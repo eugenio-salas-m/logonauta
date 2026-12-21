@@ -1,14 +1,94 @@
-import type { Server } from 'socket.io';
+import type { Server, Socket } from 'socket.io';
 import type {
   ClientToServerEvents,
+  GameMovePayload,
+  PromotionPiece,
   ServerToClientEvents,
 } from '../types/socket.js';
-import type { RoomManager } from '../rooms/roomManager.js';
+import type { DisconnectOutcome, RoomManager } from '../rooms/roomManager.js';
 
 export type TypedSocketServer = Server<
   ClientToServerEvents,
   ServerToClientEvents
 >;
+
+type TypedSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
+
+const VALID_PROMOTIONS = new Set<PromotionPiece>(['q', 'r', 'b', 'n']);
+const SQUARE_PATTERN = /^[a-h][1-8]$/;
+
+function parseMovePayload(raw: unknown): GameMovePayload | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Record<string, unknown>;
+  if (
+    typeof candidate.roomId !== 'string' ||
+    typeof candidate.from !== 'string' ||
+    typeof candidate.to !== 'string'
+  ) {
+    return null;
+  }
+
+  if (
+    !SQUARE_PATTERN.test(candidate.from) ||
+    !SQUARE_PATTERN.test(candidate.to)
+  ) {
+    return null;
+  }
+
+  let promotion: PromotionPiece | undefined;
+  if (candidate.promotion !== undefined) {
+    if (
+      typeof candidate.promotion !== 'string' ||
+      !VALID_PROMOTIONS.has(candidate.promotion as PromotionPiece)
+    ) {
+      return null;
+    }
+    promotion = candidate.promotion as PromotionPiece;
+  }
+
+  return {
+    roomId: candidate.roomId.trim(),
+    from: candidate.from,
+    to: candidate.to,
+    promotion,
+  };
+}
+
+export function emitDisconnectOutcome(
+  io: TypedSocketServer,
+  outcome: DisconnectOutcome,
+  departingSocket?: TypedSocket
+): void {
+  if (!outcome.roomId) return;
+
+  if (departingSocket) {
+    void departingSocket.leave(outcome.roomId);
+  }
+
+  if (outcome.type === 'room_closed' && outcome.closedPayload) {
+    if (outcome.notifySocketId) {
+      io.to(outcome.notifySocketId).emit('room:closed', outcome.closedPayload);
+    }
+    io.in(outcome.roomId).socketsLeave(outcome.roomId);
+  } else if (
+    outcome.type === 'guest_left' &&
+    outcome.notifySocketId &&
+    outcome.presencePayload
+  ) {
+    io.to(outcome.notifySocketId).emit(
+      'room:guest_left',
+      outcome.presencePayload
+    );
+  } else if (
+    outcome.type === 'opponent_reconnecting' &&
+    outcome.notifySocketId &&
+    outcome.reconnectingNotice
+  ) {
+    io.to(outcome.notifySocketId).emit('room:opponent_reconnecting', {
+      notice: outcome.reconnectingNotice,
+    });
+  }
+}
 
 export function registerSocketHandlers(
   io: TypedSocketServer,
@@ -20,30 +100,8 @@ export function registerSocketHandlers(
         socket.id
       );
 
-      if (previousDisconnect?.roomId) {
-        void socket.leave(previousDisconnect.roomId);
-        if (
-          previousDisconnect.type === 'room_closed' &&
-          previousDisconnect.notifySocketId &&
-          previousDisconnect.closedPayload
-        ) {
-          io.to(previousDisconnect.notifySocketId).emit(
-            'room:closed',
-            previousDisconnect.closedPayload
-          );
-          io.in(previousDisconnect.roomId).socketsLeave(
-            previousDisconnect.roomId
-          );
-        } else if (
-          previousDisconnect.type === 'guest_left' &&
-          previousDisconnect.notifySocketId &&
-          previousDisconnect.presencePayload
-        ) {
-          io.to(previousDisconnect.notifySocketId).emit(
-            'room:guest_left',
-            previousDisconnect.presencePayload
-          );
-        }
+      if (previousDisconnect) {
+        emitDisconnectOutcome(io, previousDisconnect, socket);
       }
 
       if (response.ok) {
@@ -56,11 +114,14 @@ export function registerSocketHandlers(
     });
 
     socket.on('room:join', (payload, ack) => {
-      const roomId = payload?.roomId ?? '';
-      const { response, hostNotification } = roomManager.joinRoom(
-        socket.id,
-        roomId
-      );
+      const roomId =
+        payload && typeof payload.roomId === 'string' ? payload.roomId : '';
+      const { response, previousDisconnect, hostNotification } =
+        roomManager.joinRoom(socket.id, roomId);
+
+      if (previousDisconnect) {
+        emitDisconnectOutcome(io, previousDisconnect, socket);
+      }
 
       if (response.ok) {
         void socket.join(response.roomId);
@@ -77,7 +138,67 @@ export function registerSocketHandlers(
       }
     });
 
-    socket.on('game:move', (payload, ack) => {
+    socket.on('room:reconnect', (payload, ack) => {
+      const roomId =
+        payload && typeof payload.roomId === 'string' ? payload.roomId : '';
+      const token =
+        payload && typeof payload.token === 'string' ? payload.token : '';
+
+      const outcome = roomManager.reconnectRoom(socket.id, roomId, token);
+
+      if (outcome.response.ok) {
+        if (outcome.replacedSocketId) {
+          const oldSocket = io.sockets.sockets.get(outcome.replacedSocketId);
+          if (oldSocket) {
+            void oldSocket.leave(outcome.response.roomId);
+            oldSocket.disconnect(true);
+          }
+        }
+
+        void socket.join(outcome.response.roomId);
+
+        if (outcome.opponentNotification) {
+          io.to(outcome.opponentNotification.socketId).emit(
+            'room:opponent_reconnected',
+            { notice: outcome.opponentNotification.notice }
+          );
+        }
+      }
+
+      if (typeof ack === 'function') {
+        ack(outcome.response);
+      }
+    });
+
+    socket.on('room:leave', (payload, ack) => {
+      const roomId =
+        payload && typeof payload.roomId === 'string' ? payload.roomId : '';
+      const outcome = roomManager.leaveRoom(socket.id, roomId);
+
+      if (outcome.response.ok && outcome.roomId) {
+        void socket.leave(outcome.roomId);
+        if (outcome.hostNotification) {
+          io.to(outcome.hostNotification.hostSocketId).emit(
+            'room:guest_left',
+            outcome.hostNotification.payload
+          );
+        }
+      }
+
+      if (typeof ack === 'function') {
+        ack(outcome.response);
+      }
+    });
+
+    socket.on('game:move', (rawPayload, ack) => {
+      const payload = parseMovePayload(rawPayload);
+      if (!payload) {
+        if (typeof ack === 'function') {
+          ack({ ok: false, code: 'INVALID_PAYLOAD' });
+        }
+        return;
+      }
+
       const outcome = roomManager.makeMove(socket.id, payload);
 
       if (outcome.response.ok && outcome.state) {
@@ -90,7 +211,8 @@ export function registerSocketHandlers(
     });
 
     socket.on('game:end', (payload) => {
-      const roomId = payload?.roomId ?? '';
+      const roomId =
+        payload && typeof payload.roomId === 'string' ? payload.roomId : '';
       const outcome = roomManager.endGame(socket.id, roomId);
 
       if (outcome.ok && outcome.roomId && outcome.closedPayload) {
@@ -99,31 +221,10 @@ export function registerSocketHandlers(
       }
     });
 
-    socket.on('disconnect', () => {
-      const outcome = roomManager.handleDisconnect(socket.id);
-
-      if (
-        outcome.type === 'room_closed' &&
-        outcome.roomId &&
-        outcome.closedPayload
-      ) {
-        if (outcome.notifySocketId) {
-          io.to(outcome.notifySocketId).emit(
-            'room:closed',
-            outcome.closedPayload
-          );
-        }
-        io.in(outcome.roomId).socketsLeave(outcome.roomId);
-      } else if (
-        outcome.type === 'guest_left' &&
-        outcome.notifySocketId &&
-        outcome.presencePayload
-      ) {
-        io.to(outcome.notifySocketId).emit(
-          'room:guest_left',
-          outcome.presencePayload
-        );
-      }
+    socket.on('disconnect', (reason) => {
+      const immediate = reason === 'client namespace disconnect';
+      const outcome = roomManager.handleDisconnect(socket.id, { immediate });
+      emitDisconnectOutcome(io, outcome);
     });
   });
 }

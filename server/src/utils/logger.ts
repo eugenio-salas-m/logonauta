@@ -21,22 +21,37 @@ export function getMemoryUsageSnapshot(): MemoryUsageSnapshot {
   };
 }
 
+function safeSerialize(entry: Record<string, unknown>): string {
+  try {
+    return JSON.stringify(entry);
+  } catch {
+    return JSON.stringify({
+      severity: entry.severity,
+      timestamp: entry.timestamp,
+      event: entry.event,
+      message: entry.message,
+      serializationError: true,
+      memoryUsage: entry.memoryUsage,
+    });
+  }
+}
+
 function writeLog(
   severity: GcpSeverity,
   event: string,
   message: string,
   meta: Record<string, unknown> = {}
 ): void {
-  const entry = {
+  const entry: Record<string, unknown> = {
+    ...meta,
     severity,
     timestamp: new Date().toISOString(),
     event,
     message,
-    ...meta,
     memoryUsage: getMemoryUsageSnapshot(),
   };
 
-  process.stdout.write(`${JSON.stringify(entry)}\n`);
+  process.stdout.write(`${safeSerialize(entry)}\n`);
 }
 
 export const logger = {

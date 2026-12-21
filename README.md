@@ -10,7 +10,8 @@ Ajedrez minimalista en tiempo real sin distracciones, construido en TypeScript c
 - Máximo 2 jugadores por sala (anfitrión con blancas e invitado con negras); cualquier tercero es rechazado.
 - Desconexión del anfitrión destruye la sala y termina la partida para el invitado.
 - Desconexión del invitado libera su lugar manteniendo el tablero intacto para que otra persona con el enlace continúe.
-- Botón **«Terminar juego»** disponible para ambos jugadores.
+- Botón **«Terminar juego»** (con confirmación rápida) para el anfitrión y **«Salir de la partida»** (libera el lugar manteniendo el tablero) para el invitado.
+- Reconexión controlada con ventana de gracia de 20 s ante microcortes móviles o corte de 60 min de Cloud Run, con cierre inmediato ante cierre explícito de pestaña.
 - Enlaces a partidas cerradas o inexistentes redirigen automáticamente a la pantalla de inicio.
 - Temporizador de inactividad en servidor: aviso a los 30 minutos sin movimientos y cierre automático 2 minutos después si no hay jugadas.
 - Logs estructurados en JSON por `stdout` compatibles con Google Cloud Logging (creación/cierre de salas y uso de memoria del proceso).
@@ -40,6 +41,8 @@ cd client && npm run dev
 - `CLIENT_ORIGIN` (por defecto `http://localhost:5173`, usado solo fuera de producción)
 - `INACTIVITY_WARNING_MS` (por defecto `1800000`, 30 minutos)
 - `INACTIVITY_CLOSE_GRACE_MS` (por defecto `120000`, 2 minutos)
+- `RECONNECT_GRACE_MS` (por defecto `20000`, 20 segundos)
+- `MAX_ACTIVE_ROOMS` (por defecto `500`)
 
 ## Despliegue en Google Cloud Run
 

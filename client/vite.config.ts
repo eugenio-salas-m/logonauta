@@ -31,7 +31,7 @@ export default defineConfig({
         ],
       },
       workbox: {
-        navigateFallbackDenylist: [/^\/socket\.io/, /^\/health/],
+        navigateFallbackDenylist: [/^\/socket\.io/, /^\/health/, /^\/api\//],
       },
     }),
   ],
@@ -44,6 +44,10 @@ export default defineConfig({
         changeOrigin: true,
       },
       '/health': {
+        target: 'http://localhost:8080',
+        changeOrigin: true,
+      },
+      '/api': {
         target: 'http://localhost:8080',
         changeOrigin: true,
       },

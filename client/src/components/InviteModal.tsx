@@ -7,6 +7,8 @@ interface InviteModalProps {
 
 export function InviteModal({ inviteUrl, onClose }: InviteModalProps) {
   const [copied, setCopied] = useState(false);
+  const canNativeShare =
+    typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
   async function handleCopy() {
     try {
@@ -23,6 +25,22 @@ export function InviteModal({ inviteUrl, onClose }: InviteModalProps) {
         setCopied(true);
         setTimeout(() => setCopied(false), 2000);
       }
+    }
+  }
+
+  async function handleShare() {
+    if (!canNativeShare) return;
+    try {
+      await navigator.share({
+        title: 'Logonauta',
+        text: 'Únete a mi partida de ajedrez',
+        url: inviteUrl,
+      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        return;
+      }
+      await handleCopy();
     }
   }
 
@@ -54,13 +72,28 @@ export function InviteModal({ inviteUrl, onClose }: InviteModalProps) {
             onFocus={(event) => event.currentTarget.select()}
             className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-200 focus:border-zinc-500 focus:outline-none"
           />
-          <button
-            type="button"
-            onClick={handleCopy}
-            className="shrink-0 rounded-lg bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-950 transition hover:bg-white"
-          >
-            {copied ? 'Copiado' : 'Copiar'}
-          </button>
+          <div className="flex shrink-0 gap-2">
+            {canNativeShare && (
+              <button
+                type="button"
+                onClick={() => void handleShare()}
+                className="flex-1 rounded-lg bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-950 transition hover:bg-white sm:flex-none"
+              >
+                Compartir
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleCopy()}
+              className={`flex-1 rounded-lg px-4 py-2 text-sm font-medium transition sm:flex-none ${
+                canNativeShare
+                  ? 'border border-zinc-700 bg-zinc-800 text-zinc-100 hover:border-zinc-500 hover:bg-zinc-700'
+                  : 'bg-zinc-100 text-zinc-950 hover:bg-white'
+              }`}
+            >
+              {copied ? 'Copiado' : 'Copiar'}
+            </button>
+          </div>
         </div>
 
         <div className="mt-5 flex justify-end">

@@ -11,15 +11,19 @@ import type {
   RoomCloseReason,
   RoomCreateResponse,
   RoomJoinResponse,
+  RoomLeaveResponse,
   RoomPresencePayload,
+  RoomReconnectResponse,
   RoomStatus,
 } from '../types/socket.js';
 import { logger } from '../utils/logger.js';
 
 interface Room {
   id: string;
-  hostSocketId: string;
+  hostSocketId: string | null;
   guestSocketId: string | null;
+  hostToken: string;
+  guestToken: string | null;
   chess: Chess;
   status: RoomStatus;
   result?: GameResult;
@@ -28,6 +32,8 @@ interface Room {
   inactivityClosesAt: number | null;
   warningTimer: NodeJS.Timeout | null;
   closeTimer: NodeJS.Timeout | null;
+  hostDisconnectTimer: NodeJS.Timeout | null;
+  guestDisconnectTimer: NodeJS.Timeout | null;
 }
 
 export interface RoomManagerCallbacks {
@@ -36,19 +42,27 @@ export interface RoomManagerCallbacks {
     payload: InactivityWarningPayload
   ) => void;
   onRoomClosed: (roomId: string, payload: RoomClosedPayload) => void;
+  onGuestLeft: (
+    roomId: string,
+    hostSocketId: string | null,
+    payload: RoomPresencePayload
+  ) => void;
 }
 
 export interface RoomManagerOptions {
   inactivityWarningMs: number;
   inactivityCloseGraceMs: number;
+  reconnectGraceMs: number;
+  maxActiveRooms: number;
   callbacks: RoomManagerCallbacks;
 }
 
 export interface DisconnectOutcome {
-  type: 'none' | 'room_closed' | 'guest_left';
+  type: 'none' | 'room_closed' | 'guest_left' | 'opponent_reconnecting';
   roomId?: string;
   closedPayload?: RoomClosedPayload;
   presencePayload?: RoomPresencePayload;
+  reconnectingNotice?: string;
   notifySocketId?: string;
 }
 
@@ -58,23 +72,62 @@ export interface EndGameOutcome {
   closedPayload?: RoomClosedPayload;
 }
 
+export interface LeaveRoomOutcome {
+  response: RoomLeaveResponse;
+  roomId?: string;
+  hostNotification?: {
+    hostSocketId: string;
+    payload: RoomPresencePayload;
+  };
+}
+
 export interface MoveOutcome {
   response: GameMoveResponse;
   state?: GameStatePayload;
 }
 
+export interface ReconnectOutcome {
+  response: RoomReconnectResponse;
+  replacedSocketId?: string;
+  opponentNotification?: {
+    socketId: string;
+    notice: string;
+  };
+}
+
 const ROOM_ID_PATTERN = /^[A-Za-z0-9_-]{6,32}$/;
+const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
+
+function safeTokenEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function formatGraceLabel(ms: number): string {
+  const totalSeconds = Math.max(1, Math.round(ms / 1000));
+  if (totalSeconds >= 60 && totalSeconds % 60 === 0) {
+    const minutes = totalSeconds / 60;
+    return minutes === 1 ? '1 minuto' : `${minutes} minutos`;
+  }
+  return totalSeconds === 1 ? '1 segundo' : `${totalSeconds} segundos`;
+}
 
 export class RoomManager {
   private readonly rooms = new Map<string, Room>();
   private readonly socketToRoom = new Map<string, string>();
   private readonly inactivityWarningMs: number;
   private readonly inactivityCloseGraceMs: number;
+  private readonly reconnectGraceMs: number;
+  private readonly maxActiveRooms: number;
   private readonly callbacks: RoomManagerCallbacks;
 
   constructor(options: RoomManagerOptions) {
     this.inactivityWarningMs = options.inactivityWarningMs;
     this.inactivityCloseGraceMs = options.inactivityCloseGraceMs;
+    this.reconnectGraceMs = options.reconnectGraceMs;
+    this.maxActiveRooms = options.maxActiveRooms;
     this.callbacks = options.callbacks;
   }
 
@@ -82,21 +135,50 @@ export class RoomManager {
     return this.rooms.size;
   }
 
+  getActiveRoomIds(): string[] {
+    return Array.from(this.rooms.keys());
+  }
+
   createRoom(hostSocketId: string): {
     response: RoomCreateResponse;
     previousDisconnect?: DisconnectOutcome;
   } {
+    const alreadyInRoom = this.socketToRoom.has(hostSocketId);
+    if (!alreadyInRoom && this.rooms.size >= this.maxActiveRooms) {
+      logger.warning(
+        'MAX_ROOMS_REACHED',
+        'Límite máximo de salas activas alcanzado',
+        {
+          activeRooms: this.rooms.size,
+          maxActiveRooms: this.maxActiveRooms,
+        }
+      );
+      return {
+        response: {
+          ok: false,
+          code: 'SERVER_BUSY',
+          message:
+            'El servidor alcanzó el límite de salas activas. Intenta nuevamente en unos minutos.',
+        },
+      };
+    }
+
     let previousDisconnect: DisconnectOutcome | undefined;
-    if (this.socketToRoom.has(hostSocketId)) {
-      previousDisconnect = this.handleDisconnect(hostSocketId);
+    if (alreadyInRoom) {
+      previousDisconnect = this.handleDisconnect(hostSocketId, {
+        immediate: true,
+      });
     }
 
     const roomId = this.generateUniqueRoomId();
+    const hostToken = this.generateToken();
     const now = Date.now();
     const room: Room = {
       id: roomId,
       hostSocketId,
       guestSocketId: null,
+      hostToken,
+      guestToken: null,
       chess: new Chess(),
       status: 'waiting',
       createdAt: now,
@@ -104,6 +186,8 @@ export class RoomManager {
       inactivityClosesAt: null,
       warningTimer: null,
       closeTimer: null,
+      hostDisconnectTimer: null,
+      guestDisconnectTimer: null,
     };
 
     this.rooms.set(roomId, room);
@@ -122,6 +206,7 @@ export class RoomManager {
         roomId,
         role: 'host',
         color: 'w',
+        reconnectToken: hostToken,
         state: this.buildGameState(
           room,
           'Sala creada. Comparte el enlace para invitar a tu oponente.'
@@ -135,6 +220,7 @@ export class RoomManager {
     rawRoomId: string
   ): {
     response: RoomJoinResponse;
+    previousDisconnect?: DisconnectOutcome;
     hostNotification?: {
       hostSocketId: string;
       payload: RoomPresencePayload;
@@ -172,7 +258,21 @@ export class RoomManager {
       };
     }
 
-    if (room.guestSocketId && room.guestSocketId !== socketId) {
+    if (room.guestSocketId === socketId && room.guestToken) {
+      return {
+        response: {
+          ok: true,
+          roomId,
+          role: 'guest',
+          color: 'b',
+          reconnectToken: room.guestToken,
+          state: this.buildGameState(room),
+          inactivityWarning: this.buildActiveInactivityWarning(room),
+        },
+      };
+    }
+
+    if (room.guestSocketId !== null || room.guestDisconnectTimer !== null) {
       return {
         response: {
           ok: false,
@@ -182,14 +282,17 @@ export class RoomManager {
       };
     }
 
+    let previousDisconnect: DisconnectOutcome | undefined;
     if (
       this.socketToRoom.has(socketId) &&
       this.socketToRoom.get(socketId) !== roomId
     ) {
-      this.handleDisconnect(socketId);
+      previousDisconnect = this.handleDisconnect(socketId, { immediate: true });
     }
 
+    const guestToken = this.generateToken();
     room.guestSocketId = socketId;
+    room.guestToken = guestToken;
     this.socketToRoom.set(socketId, roomId);
 
     if (room.status !== 'finished') {
@@ -209,20 +312,154 @@ export class RoomManager {
     const inactivityWarning = this.buildActiveInactivityWarning(room);
 
     return {
+      previousDisconnect,
       response: {
         ok: true,
         roomId,
         role: 'guest',
         color: 'b',
+        reconnectToken: guestToken,
         state: this.buildGameState(room, notice),
         inactivityWarning,
       },
-      hostNotification: {
-        hostSocketId: room.hostSocketId,
-        payload: {
-          status: room.status,
-          notice: 'El invitado se ha conectado. La partida está en curso.',
+      hostNotification: room.hostSocketId
+        ? {
+            hostSocketId: room.hostSocketId,
+            payload: {
+              status: room.status,
+              notice: 'El invitado se ha conectado. La partida está en curso.',
+            },
+          }
+        : undefined,
+    };
+  }
+
+  reconnectRoom(
+    socketId: string,
+    rawRoomId: string,
+    rawToken: string
+  ): ReconnectOutcome {
+    const roomId = typeof rawRoomId === 'string' ? rawRoomId.trim() : '';
+    const token = typeof rawToken === 'string' ? rawToken.trim() : '';
+
+    if (!ROOM_ID_PATTERN.test(roomId)) {
+      return {
+        response: {
+          ok: false,
+          code: 'ROOM_NOT_FOUND',
+          message: 'La partida ya no existe o fue cerrada.',
         },
+      };
+    }
+
+    const room = this.rooms.get(roomId);
+    if (!room) {
+      return {
+        response: {
+          ok: false,
+          code: 'ROOM_NOT_FOUND',
+          message: 'La partida ya no existe o fue cerrada.',
+        },
+      };
+    }
+
+    if (!TOKEN_PATTERN.test(token)) {
+      return {
+        response: {
+          ok: false,
+          code: 'INVALID_TOKEN',
+          message: 'No fue posible restaurar tu sesión en la partida.',
+        },
+      };
+    }
+
+    if (safeTokenEquals(token, room.hostToken)) {
+      if (room.hostDisconnectTimer) {
+        clearTimeout(room.hostDisconnectTimer);
+        room.hostDisconnectTimer = null;
+      }
+
+      const previousSocketId =
+        room.hostSocketId && room.hostSocketId !== socketId
+          ? room.hostSocketId
+          : undefined;
+      if (previousSocketId) {
+        this.socketToRoom.delete(previousSocketId);
+      }
+
+      room.hostSocketId = socketId;
+      this.socketToRoom.set(socketId, roomId);
+
+      logger.info('HOST_RECONNECTED', 'Anfitrión reconectado dentro de gracia', {
+        roomId,
+        activeRooms: this.rooms.size,
+      });
+
+      return {
+        replacedSocketId: previousSocketId,
+        response: {
+          ok: true,
+          roomId,
+          role: 'host',
+          color: 'w',
+          state: this.buildGameState(room, 'Conexión restablecida.'),
+          inactivityWarning: this.buildActiveInactivityWarning(room),
+        },
+        opponentNotification: room.guestSocketId
+          ? {
+              socketId: room.guestSocketId,
+              notice: 'El anfitrión se reconectó. La partida continúa.',
+            }
+          : undefined,
+      };
+    }
+
+    if (room.guestToken && safeTokenEquals(token, room.guestToken)) {
+      if (room.guestDisconnectTimer) {
+        clearTimeout(room.guestDisconnectTimer);
+        room.guestDisconnectTimer = null;
+      }
+
+      const previousSocketId =
+        room.guestSocketId && room.guestSocketId !== socketId
+          ? room.guestSocketId
+          : undefined;
+      if (previousSocketId) {
+        this.socketToRoom.delete(previousSocketId);
+      }
+
+      room.guestSocketId = socketId;
+      this.socketToRoom.set(socketId, roomId);
+
+      logger.info('GUEST_RECONNECTED', 'Invitado reconectado dentro de gracia', {
+        roomId,
+        activeRooms: this.rooms.size,
+      });
+
+      return {
+        replacedSocketId: previousSocketId,
+        response: {
+          ok: true,
+          roomId,
+          role: 'guest',
+          color: 'b',
+          state: this.buildGameState(room, 'Conexión restablecida.'),
+          inactivityWarning: this.buildActiveInactivityWarning(room),
+        },
+        opponentNotification: room.hostSocketId
+          ? {
+              socketId: room.hostSocketId,
+              notice: 'El invitado se reconectó. La partida continúa.',
+            }
+          : undefined,
+      };
+    }
+
+    return {
+      response: {
+        ok: false,
+        code: 'INVALID_TOKEN',
+        message: 'Tu lugar en esta partida ya no está disponible.',
       },
     };
   }
@@ -242,7 +479,7 @@ export class RoomManager {
       return { response: { ok: false, code: 'GAME_FINISHED' } };
     }
 
-    if (!room.guestSocketId) {
+    if (!room.hostSocketId || !room.guestSocketId) {
       return { response: { ok: false, code: 'WAITING_FOR_OPPONENT' } };
     }
 
@@ -293,27 +530,91 @@ export class RoomManager {
       return { ok: false };
     }
 
-    const isHost = room.hostSocketId === socketId;
-    const isGuest = room.guestSocketId === socketId;
-    if (!isHost && !isGuest) {
+    if (room.hostSocketId !== socketId) {
       return { ok: false };
     }
 
-    const reason: RoomCloseReason = isHost ? 'ENDED_BY_HOST' : 'ENDED_BY_GUEST';
-    const notice = isHost
-      ? 'El anfitrión terminó la partida.'
-      : 'El invitado terminó la partida.';
-
+    const reason: RoomCloseReason = 'ENDED_BY_HOST';
     this.destroyRoom(room, reason);
 
     return {
       ok: true,
       roomId,
-      closedPayload: { reason, notice },
+      closedPayload: {
+        reason,
+        notice: 'El anfitrión terminó la partida.',
+      },
     };
   }
 
-  handleDisconnect(socketId: string): DisconnectOutcome {
+  leaveRoom(socketId: string, roomId: string): LeaveRoomOutcome {
+    const room = this.rooms.get(roomId);
+    if (!room) {
+      return { response: { ok: false, code: 'ROOM_NOT_FOUND' } };
+    }
+
+    if (room.guestSocketId !== socketId) {
+      return { response: { ok: false, code: 'FORBIDDEN' } };
+    }
+
+    const presencePayload = this.releaseGuestSeat(room, 'GUEST_LEFT_ROOM');
+
+    return {
+      response: { ok: true },
+      roomId,
+      hostNotification: room.hostSocketId
+        ? {
+            hostSocketId: room.hostSocketId,
+            payload: presencePayload,
+          }
+        : undefined,
+    };
+  }
+
+  handleBeaconExit(rawRoomId: string, rawToken: string): DisconnectOutcome {
+    const roomId = typeof rawRoomId === 'string' ? rawRoomId.trim() : '';
+    const token = typeof rawToken === 'string' ? rawToken.trim() : '';
+    if (!ROOM_ID_PATTERN.test(roomId) || !TOKEN_PATTERN.test(token)) {
+      return { type: 'none' };
+    }
+
+    const room = this.rooms.get(roomId);
+    if (!room) {
+      return { type: 'none' };
+    }
+
+    if (safeTokenEquals(token, room.hostToken)) {
+      const guestSocketId = room.guestSocketId;
+      this.destroyRoom(room, 'HOST_DISCONNECTED');
+
+      return {
+        type: 'room_closed',
+        roomId,
+        notifySocketId: guestSocketId ?? undefined,
+        closedPayload: {
+          reason: 'HOST_DISCONNECTED',
+          notice: 'El anfitrión cerró la partida.',
+        },
+      };
+    }
+
+    if (room.guestToken && safeTokenEquals(token, room.guestToken)) {
+      const presencePayload = this.releaseGuestSeat(room, 'GUEST_CLOSED_TAB');
+      return {
+        type: 'guest_left',
+        roomId,
+        notifySocketId: room.hostSocketId ?? undefined,
+        presencePayload,
+      };
+    }
+
+    return { type: 'none' };
+  }
+
+  handleDisconnect(
+    socketId: string,
+    options: { immediate: boolean } = { immediate: false }
+  ): DisconnectOutcome {
     const roomId = this.socketToRoom.get(socketId);
     if (!roomId) {
       return { type: 'none' };
@@ -326,44 +627,99 @@ export class RoomManager {
     }
 
     if (room.hostSocketId === socketId) {
-      const guestSocketId = room.guestSocketId;
-      this.destroyRoom(room, 'HOST_DISCONNECTED');
+      if (options.immediate) {
+        const guestSocketId = room.guestSocketId;
+        this.destroyRoom(room, 'HOST_DISCONNECTED');
 
-      return {
-        type: 'room_closed',
-        roomId,
-        notifySocketId: guestSocketId ?? undefined,
-        closedPayload: {
-          reason: 'HOST_DISCONNECTED',
-          notice: 'El anfitrión se desconectó. La partida ha finalizado.',
-        },
-      };
-    }
+        return {
+          type: 'room_closed',
+          roomId,
+          notifySocketId: guestSocketId ?? undefined,
+          closedPayload: {
+            reason: 'HOST_DISCONNECTED',
+            notice: 'El anfitrión se desconectó. La partida ha finalizado.',
+          },
+        };
+      }
 
-    if (room.guestSocketId === socketId) {
-      room.guestSocketId = null;
-      if (room.status !== 'finished') {
-        room.status = 'waiting';
+      room.hostSocketId = null;
+      if (room.hostDisconnectTimer) {
+        clearTimeout(room.hostDisconnectTimer);
       }
 
       logger.info(
-        'GUEST_LEFT',
-        'Invitado desconectado; puesto liberado manteniendo el tablero',
+        'HOST_DISCONNECT_GRACE',
+        'Conexión del anfitrión interrumpida; iniciando ventana de gracia',
         {
           roomId,
+          reconnectGraceMs: this.reconnectGraceMs,
           activeRooms: this.rooms.size,
         }
       );
 
+      room.hostDisconnectTimer = setTimeout(() => {
+        room.hostDisconnectTimer = null;
+        if (!this.rooms.has(room.id) || room.hostSocketId !== null) return;
+
+        this.destroyRoom(room, 'HOST_DISCONNECTED');
+        this.callbacks.onRoomClosed(room.id, {
+          reason: 'HOST_DISCONNECTED',
+          notice: 'El anfitrión se desconectó. La partida ha finalizado.',
+        });
+      }, this.reconnectGraceMs);
+
       return {
-        type: 'guest_left',
+        type: 'opponent_reconnecting',
         roomId,
-        notifySocketId: room.hostSocketId,
-        presencePayload: {
-          status: room.status,
-          notice:
-            'El invitado se desconectó. Su lugar quedó libre para que otra persona continúe la partida con el enlace.',
-        },
+        notifySocketId: room.guestSocketId ?? undefined,
+        reconnectingNotice:
+          'Conexión del anfitrión inestable. Esperando reconexión...',
+      };
+    }
+
+    if (room.guestSocketId === socketId) {
+      if (options.immediate) {
+        const presencePayload = this.releaseGuestSeat(room, 'GUEST_DISCONNECTED');
+        return {
+          type: 'guest_left',
+          roomId,
+          notifySocketId: room.hostSocketId ?? undefined,
+          presencePayload,
+        };
+      }
+
+      room.guestSocketId = null;
+      if (room.guestDisconnectTimer) {
+        clearTimeout(room.guestDisconnectTimer);
+      }
+
+      logger.info(
+        'GUEST_DISCONNECT_GRACE',
+        'Conexión del invitado interrumpida; iniciando ventana de gracia',
+        {
+          roomId,
+          reconnectGraceMs: this.reconnectGraceMs,
+          activeRooms: this.rooms.size,
+        }
+      );
+
+      room.guestDisconnectTimer = setTimeout(() => {
+        room.guestDisconnectTimer = null;
+        if (!this.rooms.has(room.id) || room.guestSocketId !== null) return;
+
+        const presencePayload = this.releaseGuestSeat(
+          room,
+          'GUEST_RECONNECT_TIMEOUT'
+        );
+        this.callbacks.onGuestLeft(room.id, room.hostSocketId, presencePayload);
+      }, this.reconnectGraceMs);
+
+      return {
+        type: 'opponent_reconnecting',
+        roomId,
+        notifySocketId: room.hostSocketId ?? undefined,
+        reconnectingNotice:
+          'Conexión del invitado inestable. Esperando reconexión...',
       };
     }
 
@@ -378,6 +734,42 @@ export class RoomManager {
     this.socketToRoom.clear();
   }
 
+  private releaseGuestSeat(room: Room, reason: string): RoomPresencePayload {
+    if (room.guestDisconnectTimer) {
+      clearTimeout(room.guestDisconnectTimer);
+      room.guestDisconnectTimer = null;
+    }
+
+    if (
+      room.guestSocketId &&
+      this.socketToRoom.get(room.guestSocketId) === room.id
+    ) {
+      this.socketToRoom.delete(room.guestSocketId);
+    }
+
+    room.guestSocketId = null;
+    room.guestToken = null;
+    if (room.status !== 'finished') {
+      room.status = 'waiting';
+    }
+
+    logger.info(
+      'GUEST_LEFT',
+      'Invitado salió de la sala; puesto liberado manteniendo el tablero',
+      {
+        roomId: room.id,
+        reason,
+        activeRooms: this.rooms.size,
+      }
+    );
+
+    return {
+      status: room.status,
+      notice:
+        'El invitado salió de la partida. Su lugar quedó libre para que otra persona continúe con el enlace.',
+    };
+  }
+
   private generateUniqueRoomId(): string {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const candidate = crypto.randomBytes(6).toString('base64url');
@@ -388,6 +780,10 @@ export class RoomManager {
     return crypto.randomBytes(9).toString('base64url');
   }
 
+  private generateToken(): string {
+    return crypto.randomBytes(16).toString('base64url');
+  }
+
   private getPlayerColor(room: Room, socketId: string): PieceColor | null {
     if (room.hostSocketId === socketId) return 'w';
     if (room.guestSocketId === socketId) return 'b';
@@ -395,10 +791,11 @@ export class RoomManager {
   }
 
   private scheduleInactivityWarning(room: Room): void {
-    this.clearTimers(room);
+    this.clearInactivityTimers(room);
     room.inactivityClosesAt = null;
 
     room.warningTimer = setTimeout(() => {
+      room.warningTimer = null;
       if (!this.rooms.has(room.id)) return;
 
       const closesAt = Date.now() + this.inactivityCloseGraceMs;
@@ -408,11 +805,11 @@ export class RoomManager {
       );
       room.inactivityClosesAt = closesAt;
 
+      const graceLabel = formatGraceLabel(this.inactivityCloseGraceMs);
       const payload: InactivityWarningPayload = {
         closesAt,
         remainingSeconds,
-        notice:
-          'Sin movimientos recientes. La sala se cerrará en 2 minutos si no hay jugadas.',
+        notice: `Sin movimientos recientes. La sala se cerrará en ${graceLabel} si no hay jugadas.`,
       };
 
       logger.warning('INACTIVITY_WARNING', 'Alerta de inactividad emitida', {
@@ -424,6 +821,7 @@ export class RoomManager {
       this.callbacks.onInactivityWarning(room.id, payload);
 
       room.closeTimer = setTimeout(() => {
+        room.closeTimer = null;
         if (!this.rooms.has(room.id)) return;
 
         this.destroyRoom(room, 'INACTIVITY_TIMEOUT');
@@ -450,7 +848,7 @@ export class RoomManager {
     };
   }
 
-  private clearTimers(room: Room): void {
+  private clearInactivityTimers(room: Room): void {
     if (room.warningTimer) {
       clearTimeout(room.warningTimer);
       room.warningTimer = null;
@@ -461,11 +859,26 @@ export class RoomManager {
     }
   }
 
+  private clearTimers(room: Room): void {
+    this.clearInactivityTimers(room);
+    if (room.hostDisconnectTimer) {
+      clearTimeout(room.hostDisconnectTimer);
+      room.hostDisconnectTimer = null;
+    }
+    if (room.guestDisconnectTimer) {
+      clearTimeout(room.guestDisconnectTimer);
+      room.guestDisconnectTimer = null;
+    }
+  }
+
   private destroyRoom(room: Room, reason: RoomCloseReason): void {
     this.clearTimers(room);
     this.rooms.delete(room.id);
 
-    if (this.socketToRoom.get(room.hostSocketId) === room.id) {
+    if (
+      room.hostSocketId &&
+      this.socketToRoom.get(room.hostSocketId) === room.id
+    ) {
       this.socketToRoom.delete(room.hostSocketId);
     }
     if (

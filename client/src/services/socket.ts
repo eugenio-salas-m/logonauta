@@ -13,7 +13,10 @@ export function createClientSocket(): TypedClientSocket {
   const url = import.meta.env.VITE_SOCKET_URL || undefined;
   return io(url, {
     autoConnect: false,
-    reconnection: false,
+    reconnection: true,
+    reconnectionAttempts: 12,
+    reconnectionDelay: 500,
+    reconnectionDelayMax: 2500,
     transports: ['websocket', 'polling'],
   });
 }

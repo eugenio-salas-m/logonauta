@@ -15,6 +15,7 @@ interface ActiveRoom {
   roomId: string;
   role: PlayerRole;
   color: PieceColor;
+  reconnectToken: string;
   gameState: GameStatePayload;
 }
 
@@ -56,13 +57,29 @@ function ensureSocketConnected(socket: TypedClientSocket): Promise<void> {
   });
 }
 
+function sendBeaconExit(roomId: string, token: string): void {
+  if (typeof navigator === 'undefined' || typeof navigator.sendBeacon !== 'function') {
+    return;
+  }
+
+  const baseUrl = import.meta.env.VITE_SOCKET_URL || '';
+  const url = `${baseUrl}/api/rooms/beacon-exit`;
+  const payload = new Blob([JSON.stringify({ roomId, token })], {
+    type: 'application/json',
+  });
+  navigator.sendBeacon(url, payload);
+}
+
 export function useChessRoom() {
   const socketRef = useRef<TypedClientSocket | null>(null);
   const intentionalCloseRef = useRef(false);
   const activeRoomRef = useRef<ActiveRoom | null>(null);
+  const isReconnectingRef = useRef(false);
 
   const [activeRoom, setActiveRoom] = useState<ActiveRoom | null>(null);
   const [isConnecting, setIsConnecting] = useState(false);
+  const [isReconnecting, setIsReconnecting] = useState(false);
+  const [isOpponentReconnecting, setIsOpponentReconnecting] = useState(false);
   const [systemNotice, setSystemNotice] = useState<string | null>(null);
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [inactivityClosesAt, setInactivityClosesAt] = useState<number | null>(
@@ -73,6 +90,7 @@ export function useChessRoom() {
   >(null);
 
   activeRoomRef.current = activeRoom;
+  isReconnectingRef.current = isReconnecting;
 
   const getSocket = useCallback((): TypedClientSocket => {
     if (!socketRef.current) {
@@ -83,11 +101,14 @@ export function useChessRoom() {
 
   const redirectToHome = useCallback((notice: string | null) => {
     activeRoomRef.current = null;
+    isReconnectingRef.current = false;
     setActiveRoom(null);
     setShowInviteModal(false);
     setInactivityClosesAt(null);
     setInactivitySecondsLeft(null);
     setIsConnecting(false);
+    setIsReconnecting(false);
+    setIsOpponentReconnecting(false);
     setSystemNotice(notice);
 
     if (window.location.pathname !== '/') {
@@ -128,12 +149,84 @@ export function useChessRoom() {
   }, [inactivityClosesAt]);
 
   useEffect(() => {
+    const handlePageHide = (event: PageTransitionEvent) => {
+      if (event.persisted) return;
+      const current = activeRoomRef.current;
+      if (!current) return;
+      intentionalCloseRef.current = true;
+      sendBeaconExit(current.roomId, current.reconnectToken);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+
+      const current = activeRoomRef.current;
+      const socket = socketRef.current;
+
+      if (current && socket && !socket.connected) {
+        socket.connect();
+        return;
+      }
+
+      if (!current && 'serviceWorker' in navigator) {
+        void navigator.serviceWorker
+          .getRegistration()
+          .then((registration) => registration?.update())
+          .catch(() => {
+            // Ignora errores transitorios al comprobar actualización del SW.
+          });
+      }
+    };
+
+    window.addEventListener('pagehide', handlePageHide);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, []);
+
+  useEffect(() => {
     const socket = getSocket();
+
+    const handleConnect = () => {
+      const current = activeRoomRef.current;
+      if (!current || !isReconnectingRef.current) return;
+
+      socket.emit(
+        'room:reconnect',
+        { roomId: current.roomId, token: current.reconnectToken },
+        (response) => {
+          if (!response.ok) {
+            intentionalCloseRef.current = true;
+            socket.disconnect();
+            redirectToHome(response.message);
+            return;
+          }
+
+          isReconnectingRef.current = false;
+          setIsReconnecting(false);
+          setIsOpponentReconnecting(false);
+          setActiveRoom((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  gameState: response.state,
+                }
+              : null
+          );
+          applyInactivityWarning(response.inactivityWarning);
+          setSystemNotice(response.state.notice ?? 'Conexión restablecida.');
+        }
+      );
+    };
 
     const handleGuestJoined = (payload: {
       status: GameStatePayload['status'];
       notice: string;
     }) => {
+      setIsOpponentReconnecting(false);
       setActiveRoom((current) =>
         current
           ? {
@@ -153,6 +246,7 @@ export function useChessRoom() {
       status: GameStatePayload['status'];
       notice: string;
     }) => {
+      setIsOpponentReconnecting(false);
       setActiveRoom((current) =>
         current
           ? {
@@ -167,7 +261,18 @@ export function useChessRoom() {
       setSystemNotice(payload.notice);
     };
 
+    const handleOpponentReconnecting = (payload: { notice: string }) => {
+      setIsOpponentReconnecting(true);
+      setSystemNotice(payload.notice);
+    };
+
+    const handleOpponentReconnected = (payload: { notice: string }) => {
+      setIsOpponentReconnecting(false);
+      setSystemNotice(payload.notice);
+    };
+
     const handleGameState = (state: GameStatePayload) => {
+      setIsOpponentReconnecting(false);
       setActiveRoom((current) =>
         current
           ? {
@@ -191,31 +296,57 @@ export function useChessRoom() {
       redirectToHome(payload.notice);
     };
 
-    const handleDisconnect = () => {
+    const handleDisconnect = (reason: string) => {
       if (intentionalCloseRef.current) {
         intentionalCloseRef.current = false;
         return;
       }
 
-      if (activeRoomRef.current) {
-        redirectToHome('Se perdió la conexión con el servidor.');
+      if (!activeRoomRef.current) return;
+
+      if (reason === 'io client disconnect') {
+        redirectToHome('Se cerró la conexión con el servidor.');
+        return;
+      }
+
+      isReconnectingRef.current = true;
+      setIsReconnecting(true);
+      setSystemNotice('Conexión interrumpida. Reconectando...');
+
+      if (reason === 'io server disconnect') {
+        socket.connect();
       }
     };
 
+    const handleReconnectFailed = () => {
+      if (!activeRoomRef.current) return;
+      intentionalCloseRef.current = true;
+      socket.disconnect();
+      redirectToHome('Se perdió la conexión con el servidor.');
+    };
+
+    socket.on('connect', handleConnect);
     socket.on('room:guest_joined', handleGuestJoined);
     socket.on('room:guest_left', handleGuestLeft);
+    socket.on('room:opponent_reconnecting', handleOpponentReconnecting);
+    socket.on('room:opponent_reconnected', handleOpponentReconnected);
     socket.on('game:state', handleGameState);
     socket.on('room:inactivity_warning', handleInactivityWarning);
     socket.on('room:closed', handleRoomClosed);
     socket.on('disconnect', handleDisconnect);
+    socket.io.on('reconnect_failed', handleReconnectFailed);
 
     return () => {
+      socket.off('connect', handleConnect);
       socket.off('room:guest_joined', handleGuestJoined);
       socket.off('room:guest_left', handleGuestLeft);
+      socket.off('room:opponent_reconnecting', handleOpponentReconnecting);
+      socket.off('room:opponent_reconnected', handleOpponentReconnected);
       socket.off('game:state', handleGameState);
       socket.off('room:inactivity_warning', handleInactivityWarning);
       socket.off('room:closed', handleRoomClosed);
       socket.off('disconnect', handleDisconnect);
+      socket.io.off('reconnect_failed', handleReconnectFailed);
     };
   }, [applyInactivityWarning, getSocket, redirectToHome]);
 
@@ -243,9 +374,12 @@ export function useChessRoom() {
             roomId: response.roomId,
             role: response.role,
             color: response.color,
+            reconnectToken: response.reconnectToken,
             gameState: response.state,
           });
           setShowInviteModal(false);
+          setIsReconnecting(false);
+          setIsOpponentReconnecting(false);
           setSystemNotice(response.state.notice ?? null);
           applyInactivityWarning(response.inactivityWarning);
           setIsConnecting(false);
@@ -313,8 +447,11 @@ export function useChessRoom() {
           roomId: response.roomId,
           role: response.role,
           color: response.color,
+          reconnectToken: response.reconnectToken,
           gameState: response.state,
         });
+        setIsReconnecting(false);
+        setIsOpponentReconnecting(false);
         setSystemNotice(response.state.notice ?? null);
         setShowInviteModal(true);
         setIsConnecting(false);
@@ -350,18 +487,38 @@ export function useChessRoom() {
   const endGame = useCallback(() => {
     const current = activeRoomRef.current;
     const socket = socketRef.current;
-    if (!current) return;
+    if (!current || current.role !== 'host') return;
 
     if (socket?.connected) {
       socket.emit('game:end', { roomId: current.roomId });
     } else {
+      sendBeaconExit(current.roomId, current.reconnectToken);
       redirectToHome('La partida ha finalizado.');
+    }
+  }, [redirectToHome]);
+
+  const leaveGame = useCallback(() => {
+    const current = activeRoomRef.current;
+    const socket = socketRef.current;
+    if (!current || current.role !== 'guest') return;
+
+    if (socket?.connected) {
+      socket.emit('room:leave', { roomId: current.roomId }, () => {
+        intentionalCloseRef.current = true;
+        socket.disconnect();
+        redirectToHome('Has salido de la partida.');
+      });
+    } else {
+      sendBeaconExit(current.roomId, current.reconnectToken);
+      redirectToHome('Has salido de la partida.');
     }
   }, [redirectToHome]);
 
   return {
     activeRoom,
     isConnecting,
+    isReconnecting,
+    isOpponentReconnecting,
     systemNotice,
     inactivitySecondsLeft,
     showInviteModal,
@@ -370,5 +527,6 @@ export function useChessRoom() {
     createRoom,
     makeMove,
     endGame,
+    leaveGame,
   };
 }

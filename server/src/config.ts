@@ -11,6 +11,7 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
 }
 
 export const config = {
+  host: '0.0.0.0',
   port: parsePositiveInt(process.env.PORT, 8080),
   nodeEnv: process.env.NODE_ENV ?? 'development',
   clientOrigin: process.env.CLIENT_ORIGIN ?? 'http://localhost:5173',
@@ -22,6 +23,11 @@ export const config = {
     process.env.INACTIVITY_CLOSE_GRACE_MS,
     2 * 60 * 1000
   ),
+  reconnectGraceMs: parsePositiveInt(
+    process.env.RECONNECT_GRACE_MS,
+    20 * 1000
+  ),
+  maxActiveRooms: parsePositiveInt(process.env.MAX_ACTIVE_ROOMS, 500),
   clientDistPath:
     process.env.CLIENT_DIST_PATH ??
     path.resolve(__dirname, '../../client/dist'),

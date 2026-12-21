@@ -6,6 +6,8 @@ export function App() {
   const {
     activeRoom,
     isConnecting,
+    isReconnecting,
+    isOpponentReconnecting,
     systemNotice,
     inactivitySecondsLeft,
     showInviteModal,
@@ -14,6 +16,7 @@ export function App() {
     createRoom,
     makeMove,
     endGame,
+    leaveGame,
   } = useChessRoom();
 
   if (!activeRoom) {
@@ -34,11 +37,14 @@ export function App() {
       gameState={activeRoom.gameState}
       systemNotice={systemNotice}
       inactivitySecondsLeft={inactivitySecondsLeft}
+      isReconnecting={isReconnecting}
+      isOpponentReconnecting={isOpponentReconnecting}
       showInviteModal={showInviteModal}
       onOpenInviteModal={openInviteModal}
       onCloseInviteModal={closeInviteModal}
       onMove={makeMove}
       onEndGame={endGame}
+      onLeaveGame={leaveGame}
     />
   );
 }

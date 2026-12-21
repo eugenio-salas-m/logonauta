@@ -1,0 +1,28 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function parsePositiveInt(value: string | undefined, fallback: number): number {
+  if (!value) return fallback;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export const config = {
+  port: parsePositiveInt(process.env.PORT, 8080),
+  nodeEnv: process.env.NODE_ENV ?? 'development',
+  clientOrigin: process.env.CLIENT_ORIGIN ?? 'http://localhost:5173',
+  inactivityWarningMs: parsePositiveInt(
+    process.env.INACTIVITY_WARNING_MS,
+    30 * 60 * 1000
+  ),
+  inactivityCloseGraceMs: parsePositiveInt(
+    process.env.INACTIVITY_CLOSE_GRACE_MS,
+    2 * 60 * 1000
+  ),
+  clientDistPath:
+    process.env.CLIENT_DIST_PATH ??
+    path.resolve(__dirname, '../../client/dist'),
+} as const;

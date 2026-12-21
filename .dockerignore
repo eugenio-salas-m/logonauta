@@ -1,0 +1,9 @@
+.git
+.gitignore
+README.md
+**/node_modules
+**/dist
+**/.vite
+*.log
+.env
+.env.*

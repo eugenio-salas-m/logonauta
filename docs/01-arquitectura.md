@@ -76,7 +76,7 @@ Logonauta/
 │       ├── services/socket.ts        # Cliente Socket.io con reconexión controlada
 │       ├── hooks/useChessRoom.ts     # Estado de sala, reconexión, pagehide beacon y SW update
 │       └── components/               # HomeScreen, GameScreen, ChessBoard, ChessPieceSvg,
-│                                     # InviteModal, PromotionModal, SystemNotice
+│                                     # AppLogo, InviteModal, PromotionModal, SystemNotice
 └── server/
     ├── package.json
     ├── tsconfig.json
@@ -154,7 +154,7 @@ Configuradas en `server/src/index.ts` mediante `setHeaders` de `express.static` 
 Definida en `client/vite.config.ts` con `vite-plugin-pwa`:
 
 - **Modo de registro:** `registerType: 'autoUpdate'` (Workbox genera `self.skipWaiting()`, `clientsClaim()` y `cleanupOutdatedCaches()`).
-- **Manifiesto:** `name: "Logonauta"`, `short_name: "Logonauta"`, `description: "Ajedrez sin distracciones"`, `display: "standalone"`, `start_url: "/"`, `theme_color: "#09090b"`, `background_color: "#09090b"`, iconos PNG de `192x192` y `512x512` (`any maskable`).
+- **Manifiesto:** `name: "Logonauta"`, `short_name: "Logonauta"`, `description: "Ajedrez sin distracciones"`, `display: "standalone"`, `start_url: "/"`, `theme_color: "#09090b"`, `background_color: "#09090b"`, iconos PNG de `192x192` y `512x512` (`any maskable`) generados desde el isotipo SVG oficial (`#0F172A`, `#0EA5E9`, `#F97316`, `#FFFFFF`), además de `favicon.svg` y `apple-touch-icon` en `client/index.html`. Se mantienen intactas las políticas de `Cache-Control` (`public, max-age=86400` para iconos/favicon y `no-cache, no-store, must-revalidate` para `sw.js`, `manifest.webmanifest` e `index.html`).
 - **Exclusión de rutas dinámicas:** `workbox.navigateFallbackDenylist: [/^\/socket\.io/, /^\/health/, /^\/api\//]`. No existe `runtimeCaching` sobre tráfico WebSocket ni API.
 - **Actualización segura sin cortar partidas:** En `client/src/hooks/useChessRoom.ts`, al volver la pestaña a primer plano (`visibilitychange` → `visible`) y **solo cuando no hay una partida activa** (`!activeRoomRef.current`), el cliente invoca `navigator.serviceWorker.getRegistration().then(r => r?.update())`. Durante una partida activa nunca se fuerza recarga.
 

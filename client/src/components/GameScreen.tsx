@@ -6,6 +6,7 @@ import type {
   PlayerRole,
   PromotionPiece,
 } from '../types/socket';
+import { AppLogo } from './AppLogo';
 import { ChessBoard } from './ChessBoard';
 import { InviteModal } from './InviteModal';
 import { SystemNotice } from './SystemNotice';
@@ -178,7 +179,10 @@ export function GameScreen({
     <main className="flex min-h-full flex-col items-center justify-center px-4 py-6">
       <div className="flex w-full max-w-[min(88vw,560px)] flex-col items-center gap-4">
         <header className="flex w-full flex-wrap items-center justify-between gap-2 text-sm">
-          <span className="text-zinc-400">{roleSummary}</span>
+          <div className="flex items-center gap-2 text-zinc-400">
+            <AppLogo className="h-6 w-6 shrink-0" />
+            <span>{roleSummary}</span>
+          </div>
 
           <div className="flex items-center gap-2">
             {role === 'host' && gameState.status === 'waiting' && (

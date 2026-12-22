@@ -69,9 +69,19 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
 - **Decisión:** Invocar la Gemini REST API (`v1beta/models/{model}:generateContent`, default `gemini-2.5-flash`) desde `server/src/ai/geminiAgent.ts` usando `fetch` nativo de Node 22 con cabecera `x-goog-api-key`, esquema JSON estricto (`responseSchema`), lista explícita de jugadas legales UCI en el prompt, validación con `chess.js`, cancelación con `AbortController` al destruir salas, tope `MAX_ACTIVE_AI_ROOMS` (`50`) y fallback heurístico local ante timeout (`GEMINI_TIMEOUT_MS = 12000`) o jugada ilegal.
 - **Consecuencias:** La API key permanece custodiada en Secret Manager/backend, la partida nunca se congela por fallos del LLM y no quedan peticiones huérfanas en RAM al cerrarse una sala.
 
+### ADR-011: Identidad visual SVG unificada y botón principal icónico
+- **Estado:** Aceptado y vigente.
+- **Contexto:** Consolidar una marca visual coherente entre la UI React, el favicon y los iconos instalables de la PWA sin agregar dependencias ni ruido visual.
+- **Decisión:** Adoptar el isotipo SVG oficial (`#0F172A`, `#0EA5E9`, `#F97316`, `#FFFFFF`) en `client/public/favicon.svg` y en el componente reutilizable `AppLogo.tsx` (mostrado en `HomeScreen.tsx` y en versión discreta `24×24` en el encabezado de `GameScreen.tsx`), regenerar `icon-192.png` e `icon-512.png` desde la misma geometría vectorial para `manifest.webmanifest` / `apple-touch-icon`, y convertir el botón principal de `HomeScreen.tsx` en un botón icónico con el Caballo blanco de `ChessPieceSvg.tsx` (`type="n"`) con `aria-label="Jugar"` y texto oculto `sr-only`.
+- **Consecuencias:** Identidad consistente en navegador, móvil y PWA manteniendo intactas las políticas de `Cache-Control` y el minimalismo del MVP.
+
 ---
 
 ## Changelog técnico
+
+### v1.3.0 — Identidad visual SVG y botón «Jugar» icónico
+- **Marca y PWA (`favicon.svg`, `AppLogo.tsx`, `icon-192.png`, `icon-512.png`, `index.html`):** Nuevo isotipo SVG oficial aplicado en favicon, iconos PWA rasterizados con antialiasing, `apple-touch-icon`, `HomeScreen.tsx` y encabezado discreto (`24×24`) de `GameScreen.tsx`.
+- **Pantalla inicial (`HomeScreen.tsx`):** Botón principal minimalista con ícono de Caballo blanco (`ChessPieceSvg` `type="n"`), texto oculto `sr-only` y `aria-label="Jugar"`.
 
 ### v1.2.0 — Drag & Drop táctil (Pointer Events) y Agente IA (Gemini API)
 - **Interacción móvil (`ChessBoard.tsx`):** Reemplazo de HTML5 DnD por Pointer Events (`setPointerCapture`, `touch-action: none`) con pieza fantasma flotante desplazada sobre el dedo en táctil y toque-a-toque conservado como respaldo, sin sugerencias visuales.

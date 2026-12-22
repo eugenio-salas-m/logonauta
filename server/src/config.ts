@@ -28,6 +28,15 @@ export const config = {
     20 * 1000
   ),
   maxActiveRooms: parsePositiveInt(process.env.MAX_ACTIVE_ROOMS, 500),
+  maxActiveAiRooms: parsePositiveInt(process.env.MAX_ACTIVE_AI_ROOMS, 50),
+  geminiApiKey: (process.env.GEMINI_API_KEY ?? '').trim(),
+  geminiModel:
+    (process.env.GEMINI_MODEL ?? 'gemini-2.5-flash').trim() ||
+    'gemini-2.5-flash',
+  geminiTimeoutMs: parsePositiveInt(process.env.GEMINI_TIMEOUT_MS, 12 * 1000),
+  geminiBaseUrl: (
+    process.env.GEMINI_BASE_URL ?? 'https://generativelanguage.googleapis.com'
+  ).replace(/\/+$/, ''),
   clientDistPath:
     process.env.CLIENT_DIST_PATH ??
     path.resolve(__dirname, '../../client/dist'),

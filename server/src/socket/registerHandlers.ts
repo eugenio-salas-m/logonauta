@@ -1,5 +1,6 @@
 import type { Server, Socket } from 'socket.io';
 import type {
+  AiDifficulty,
   ClientToServerEvents,
   GameMovePayload,
   PromotionPiece,
@@ -15,6 +16,7 @@ export type TypedSocketServer = Server<
 type TypedSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
 
 const VALID_PROMOTIONS = new Set<PromotionPiece>(['q', 'r', 'b', 'n']);
+const VALID_AI_DIFFICULTIES = new Set<AiDifficulty>(['easy', 'medium', 'hard']);
 const SQUARE_PATTERN = /^[a-h][1-8]$/;
 
 function parseMovePayload(raw: unknown): GameMovePayload | null {
@@ -51,6 +53,27 @@ function parseMovePayload(raw: unknown): GameMovePayload | null {
     from: candidate.from,
     to: candidate.to,
     promotion,
+  };
+}
+
+function parseInviteAiPayload(
+  raw: unknown
+): { roomId: string; difficulty: AiDifficulty } | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Record<string, unknown>;
+  if (
+    typeof candidate.roomId !== 'string' ||
+    typeof candidate.difficulty !== 'string' ||
+    !VALID_AI_DIFFICULTIES.has(candidate.difficulty as AiDifficulty)
+  ) {
+    return null;
+  }
+  const roomId = candidate.roomId.trim();
+  if (!roomId) return null;
+
+  return {
+    roomId,
+    difficulty: candidate.difficulty as AiDifficulty,
   };
 }
 
@@ -163,6 +186,10 @@ export function registerSocketHandlers(
             { notice: outcome.opponentNotification.notice }
           );
         }
+
+        if (outcome.aiThinking) {
+          socket.emit('room:ai_thinking', { thinking: true });
+        }
       }
 
       if (typeof ack === 'function') {
@@ -190,6 +217,34 @@ export function registerSocketHandlers(
       }
     });
 
+    socket.on('room:invite_ai', (rawPayload, ack) => {
+      const parsed = parseInviteAiPayload(rawPayload);
+      if (!parsed) {
+        if (typeof ack === 'function') {
+          ack({
+            ok: false,
+            code: 'INVALID_PAYLOAD',
+            message: 'Solicitud de agente IA inválida.',
+          });
+        }
+        return;
+      }
+
+      const outcome = roomManager.inviteAi(
+        socket.id,
+        parsed.roomId,
+        parsed.difficulty
+      );
+
+      if (typeof ack === 'function') {
+        ack(outcome.response);
+      }
+
+      if (outcome.response.ok && outcome.shouldTriggerAiTurn) {
+        void roomManager.triggerAiTurn(parsed.roomId);
+      }
+    });
+
     socket.on('game:move', (rawPayload, ack) => {
       const payload = parseMovePayload(rawPayload);
       if (!payload) {
@@ -207,6 +262,10 @@ export function registerSocketHandlers(
 
       if (typeof ack === 'function') {
         ack(outcome.response);
+      }
+
+      if (outcome.response.ok && outcome.shouldTriggerAiTurn) {
+        void roomManager.triggerAiTurn(payload.roomId);
       }
     });
 

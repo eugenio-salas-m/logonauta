@@ -54,12 +54,28 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
 ### ADR-008: Tablero propio en React + Tailwind + SVG (cero sugerencias)
 - **Estado:** Aceptado y vigente.
 - **Contexto:** El MVP prohíbe explícitamente sugerencias visuales de jugadas, historial y dependencias pesadas innecesarias, y utiliza React 19.
-- **Decisión:** Implementar `ChessBoard.tsx` y `ChessPieceSvg.tsx` directamente en React + Tailwind + SVG (clic y arrastrar/soltar), usando `chess.js` en cliente únicamente para renderizar el `FEN` y detectar intentos geométricos de coronación.
+- **Decisión:** Implementar `ChessBoard.tsx` y `ChessPieceSvg.tsx` directamente en React + Tailwind + SVG, usando `chess.js` en cliente únicamente para renderizar el `FEN` y detectar intentos geométricos de coronación.
 - **Consecuencias:** Cero conflictos de peerDependencies con React 19, bundle liviano y control estricto de la regla de cero distracciones.
+
+### ADR-009: Drag & Drop táctil con Pointer Events en `ChessBoard.tsx`
+- **Estado:** Aceptado y vigente.
+- **Contexto:** El Drag & Drop HTML5 (`draggable`/`onDragStart`/`onDrop`) no funciona en pantallas táctiles móviles (iOS Safari y Android Chrome).
+- **Decisión:** Reemplazar HTML5 DnD por Pointer Events (`onPointerDown`, `onPointerMove`, `onPointerUp`, `onPointerCancel`), `setPointerCapture` y `touch-action: none`, con umbral de arrastre (`6 px`) para preservar toque-a-toque y pieza fantasma flotante desplazada sobre el dedo en dispositivos táctiles, manteniendo cero sugerencias de jugadas legales.
+- **Consecuencias:** Experiencia fluida y uniforme en desktop, tablets y teléfonos sin librerías externas.
+
+### ADR-010: Agente IA en backend con Gemini API (`fetch` nativo + JSON estructurado + fallback + `AbortController`)
+- **Estado:** Aceptado y vigente.
+- **Contexto:** Permitir jugar contra una IA en 3 niveles (*Fácil*, *Medio*, *Difícil*) sin exponer `GEMINI_API_KEY` al cliente ni añadir dependencias pesadas al contenedor.
+- **Decisión:** Invocar la Gemini REST API (`v1beta/models/{model}:generateContent`, default `gemini-2.5-flash`) desde `server/src/ai/geminiAgent.ts` usando `fetch` nativo de Node 22 con cabecera `x-goog-api-key`, esquema JSON estricto (`responseSchema`), lista explícita de jugadas legales UCI en el prompt, validación con `chess.js`, cancelación con `AbortController` al destruir salas, tope `MAX_ACTIVE_AI_ROOMS` (`50`) y fallback heurístico local ante timeout (`GEMINI_TIMEOUT_MS = 12000`) o jugada ilegal.
+- **Consecuencias:** La API key permanece custodiada en Secret Manager/backend, la partida nunca se congela por fallos del LLM y no quedan peticiones huérfanas en RAM al cerrarse una sala.
 
 ---
 
 ## Changelog técnico
+
+### v1.2.0 — Drag & Drop táctil (Pointer Events) y Agente IA (Gemini API)
+- **Interacción móvil (`ChessBoard.tsx`):** Reemplazo de HTML5 DnD por Pointer Events (`setPointerCapture`, `touch-action: none`) con pieza fantasma flotante desplazada sobre el dedo en táctil y toque-a-toque conservado como respaldo, sin sugerencias visuales.
+- **Agente IA en backend (`geminiAgent.ts`, `roomManager.ts`, `GameScreen.tsx`):** Botón **«Invitar IA»** junto a **«Enlace»** (solo anfitrión en `waiting`) con 3 radio buttons (*Fácil*, *Medio*, *Difícil*), eventos `room:invite_ai` y `room:ai_thinking`, salida JSON estructurada de Gemini con lista de jugadas legales UCI, validación estricta en `chess.js`, `AbortController` integrado en `clearTimers()`, fallback legal garantizado y nuevas variables `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_TIMEOUT_MS` y `MAX_ACTIVE_AI_ROOMS`.
 
 ### v1.1.0 — Endurecimiento pre-despliegue a Google Cloud Run
 - **Caché y PWA (P0):** Políticas diferenciadas de `Cache-Control` en `server/src/index.ts`, exclusión `/^\/api\//` en Workbox y comprobación de actualización del SW solo fuera de partida.

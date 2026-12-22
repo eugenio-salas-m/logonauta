@@ -19,13 +19,17 @@ flowchart LR
         EX["Express (Estáticos + SPA + /health + /api)"]
         IO["Socket.io Server"]
         RM["RoomManager (Map en RAM + chess.js + Timers)"]
+        AI["GeminiAgent (fetch nativo + AbortController)"]
         LOG["Logger JSON (stdout -> Cloud Logging)"]
     end
     CR --> EX
     CR --> IO
     IO --> RM
     EX --> RM
+    RM --> AI
+    AI -->|HTTPS + x-goog-api-key| GEM["Gemini API (generativelanguage.googleapis.com)"]
     RM --> LOG
+    AI --> LOG
 ```
 
 ---
@@ -45,6 +49,7 @@ flowchart LR
 - **Lenguaje:** TypeScript `^5.7.2` (`module: "NodeNext"`, `strict: true`, `sourceMap: false`)
 - **HTTP y WebSockets:** Express `^4.21.2`, Socket.io `^4.8.1`
 - **Motor de reglas:** `chess.js ^1.1.0` (fuente única de verdad para validación de movimientos y detección de fin de partida)
+- **Agente IA:** `server/src/ai/geminiAgent.ts` usando `fetch` nativo de Node 22 contra Gemini REST API (`v1beta/models/{model}:generateContent`) con cabecera `x-goog-api-key` (nunca expuesta al cliente ni en query string), salida JSON estructurada (`responseSchema`) y cancelación con `AbortController`
 - **Desarrollo:** `tsx ^4.19.2` (solo `devDependencies`, excluido de la imagen final)
 
 ---
@@ -77,10 +82,11 @@ Logonauta/
     ├── tsconfig.json
     └── src/
         ├── index.ts                  # Express, Cache-Control, Socket.io, /health, beacon-exit, SIGTERM
-        ├── config.ts                 # Variables de entorno y defaults
+        ├── config.ts                 # Variables de entorno y defaults (incl. Gemini API)
         ├── types/socket.ts           # Contratos tipados de Socket.io
         ├── utils/logger.ts           # Logger JSON en una línea por stdout (Cloud Logging)
-        ├── rooms/roomManager.ts      # Estado en RAM, reglas, timers 30+2 min y gracia de 20 s
+        ├── ai/geminiAgent.ts         # Cliente Gemini API (JSON estructurado, timeout y fallback legal)
+        ├── rooms/roomManager.ts      # Estado en RAM, reglas, timers 30+2 min, gracia 20 s y turno IA
         └── socket/registerHandlers.ts # Validación defensiva y wiring de eventos Socket.io
 ```
 
@@ -102,8 +108,12 @@ gcloud run deploy logonauta \
   --allow-unauthenticated \
   --port 8080 \
   --max-instances 1 \
-  --timeout 3600
+  --timeout 3600 \
+  --set-secrets="GEMINI_API_KEY=gemini-api-key:latest" \
+  --set-env-vars="GEMINI_MODEL=gemini-2.5-flash,GEMINI_TIMEOUT_MS=12000,MAX_ACTIVE_AI_ROOMS=50"
 ```
+
+> **Secreto de Gemini API:** `GEMINI_API_KEY` debe almacenarse en Google Cloud Secret Manager (`gemini-api-key`) con el rol `roles/secretmanager.secretAccessor` otorgado a la Service Account de Cloud Run. El contenedor realiza egress HTTPS directo hacia `generativelanguage.googleapis.com`; el cliente y el Cloudflare Worker nunca acceden a la llave ni a la API de Gemini.
 
 - **Región:** `southamerica-west1` (Santiago, baja latencia para Cono Sur).
 - **`--max-instances 1`:** Obligatorio mientras el estado viva en RAM para garantizar que anfitrión e invitado caigan siempre en la misma instancia.
@@ -163,6 +173,10 @@ Definida en `client/vite.config.ts` con `vite-plugin-pwa`:
 | `INACTIVITY_CLOSE_GRACE_MS` | `120000` (2 min) | Margen tras el aviso antes de destruir la sala. |
 | `RECONNECT_GRACE_MS` | `20000` (20 s) | Ventana de gracia en RAM para cortes de transporte. |
 | `MAX_ACTIVE_ROOMS` | `500` | Límite máximo de salas simultáneas en memoria. |
+| `GEMINI_API_KEY` | *(vacío)* | Secreto de Gemini API (solo backend). Si está vacío, `room:invite_ai` devuelve `AI_UNAVAILABLE`. |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Modelo de Gemini invocado en `v1beta/models/{model}:generateContent`. |
+| `GEMINI_TIMEOUT_MS` | `12000` (12 s) | Tiempo máximo por jugada de Gemini antes de abortar y aplicar fallback legal. |
+| `MAX_ACTIVE_AI_ROOMS` | `50` | Límite máximo de salas simultáneas contra IA para proteger cuota y concurrencia. |
 | `CLIENT_DIST_PATH` | `../../client/dist` | Ruta al build estático del cliente (`/app/client/dist` en Docker). |
 
 ### Logs estructurados (`server/src/utils/logger.ts`)

@@ -7,6 +7,7 @@ import express, {
   type Response,
 } from 'express';
 import { Server } from 'socket.io';
+import { GeminiChessAgent } from './ai/geminiAgent.js';
 import { config } from './config.js';
 import { RoomManager } from './rooms/roomManager.js';
 import {
@@ -58,11 +59,20 @@ const io = new Server<ClientToServerEvents, ServerToClientEvents>(httpServer, {
   pingTimeout: 20000,
 });
 
+const aiAgent = new GeminiChessAgent({
+  apiKey: config.geminiApiKey,
+  model: config.geminiModel,
+  timeoutMs: config.geminiTimeoutMs,
+  baseUrl: config.geminiBaseUrl,
+});
+
 const roomManager = new RoomManager({
   inactivityWarningMs: config.inactivityWarningMs,
   inactivityCloseGraceMs: config.inactivityCloseGraceMs,
   reconnectGraceMs: config.reconnectGraceMs,
   maxActiveRooms: config.maxActiveRooms,
+  maxActiveAiRooms: config.maxActiveAiRooms,
+  aiAgent,
   callbacks: {
     onInactivityWarning: (roomId, payload) => {
       io.to(roomId).emit('room:inactivity_warning', payload);
@@ -75,6 +85,12 @@ const roomManager = new RoomManager({
       if (hostSocketId) {
         io.to(hostSocketId).emit('room:guest_left', payload);
       }
+    },
+    onGameState: (roomId, payload) => {
+      io.to(roomId).emit('game:state', payload);
+    },
+    onAiThinking: (roomId, thinking) => {
+      io.to(roomId).emit('room:ai_thinking', { thinking });
     },
   },
 });
@@ -158,6 +174,10 @@ httpServer.listen(config.port, config.host, () => {
     inactivityCloseGraceMs: config.inactivityCloseGraceMs,
     reconnectGraceMs: config.reconnectGraceMs,
     maxActiveRooms: config.maxActiveRooms,
+    maxActiveAiRooms: config.maxActiveAiRooms,
+    aiEnabled: aiAgent.isConfigured(),
+    geminiModel: config.geminiModel,
+    geminiTimeoutMs: config.geminiTimeoutMs,
     servingStaticClient: fs.existsSync(config.clientDistPath),
   });
 });

@@ -10,6 +10,8 @@ Ajedrez minimalista en tiempo real sin distracciones, construido en TypeScript c
 - Máximo 2 jugadores por sala (anfitrión con blancas e invitado con negras); cualquier tercero es rechazado.
 - Desconexión del anfitrión destruye la sala y termina la partida para el invitado.
 - Desconexión del invitado libera su lugar manteniendo el tablero intacto para que otra persona con el enlace continúe.
+- Botón **«Invitar IA»** junto a **«Enlace»** (solo anfitrión en espera) con 3 niveles (*Fácil*, *Medio*, *Difícil*) respaldado por Gemini API desde el backend.
+- Drag & Drop táctil con Pointer Events (`touch-action: none` y pieza fantasma desplazada sobre el dedo) manteniendo toque-a-toque como respaldo.
 - Botón **«Terminar juego»** (con confirmación rápida) para el anfitrión y **«Salir de la partida»** (libera el lugar manteniendo el tablero) para el invitado.
 - Reconexión controlada con ventana de gracia de 20 s ante microcortes móviles o corte de 60 min de Cloud Run, con cierre inmediato ante cierre explícito de pestaña.
 - Enlaces a partidas cerradas o inexistentes redirigen automáticamente a la pantalla de inicio.
@@ -43,17 +45,23 @@ cd client && npm run dev
 - `INACTIVITY_CLOSE_GRACE_MS` (por defecto `120000`, 2 minutos)
 - `RECONNECT_GRACE_MS` (por defecto `20000`, 20 segundos)
 - `MAX_ACTIVE_ROOMS` (por defecto `500`)
+- `GEMINI_API_KEY` (secreto de Gemini API, solo en backend)
+- `GEMINI_MODEL` (por defecto `gemini-2.5-flash`)
+- `GEMINI_TIMEOUT_MS` (por defecto `12000`, 12 segundos)
+- `MAX_ACTIVE_AI_ROOMS` (por defecto `50`)
 
 ## Despliegue en Google Cloud Run
 
 ```bash
 gcloud run deploy logonauta \
   --source . \
-  --region us-central1 \
+  --region southamerica-west1 \
   --allow-unauthenticated \
   --port 8080 \
   --max-instances 1 \
-  --timeout 3600
+  --timeout 3600 \
+  --set-secrets="GEMINI_API_KEY=gemini-api-key:latest" \
+  --set-env-vars="GEMINI_MODEL=gemini-2.5-flash,GEMINI_TIMEOUT_MS=12000,MAX_ACTIVE_AI_ROOMS=50"
 ```
 
 > **Importante:** Dado que el estado de las partidas vive en memoria RAM del servidor, `--max-instances 1` garantiza que el anfitrión y el invitado siempre se conecten a la misma instancia, y `--timeout 3600` permite mantener conexiones WebSocket activas durante toda la partida.

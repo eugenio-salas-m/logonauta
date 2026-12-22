@@ -8,12 +8,15 @@ export function App() {
     isConnecting,
     isReconnecting,
     isOpponentReconnecting,
+    isAiThinking,
+    isInvitingAi,
     systemNotice,
     inactivitySecondsLeft,
     showInviteModal,
     openInviteModal,
     closeInviteModal,
     createRoom,
+    inviteAi,
     makeMove,
     endGame,
     leaveGame,
@@ -39,9 +42,12 @@ export function App() {
       inactivitySecondsLeft={inactivitySecondsLeft}
       isReconnecting={isReconnecting}
       isOpponentReconnecting={isOpponentReconnecting}
+      isAiThinking={isAiThinking}
+      isInvitingAi={isInvitingAi}
       showInviteModal={showInviteModal}
       onOpenInviteModal={openInviteModal}
       onCloseInviteModal={closeInviteModal}
+      onInviteAi={inviteAi}
       onMove={makeMove}
       onEndGame={endGame}
       onLeaveGame={leaveGame}

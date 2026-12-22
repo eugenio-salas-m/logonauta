@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type {
+  AiDifficulty,
   GameStatePayload,
   PieceColor,
   PlayerRole,
@@ -18,13 +19,28 @@ interface GameScreenProps {
   inactivitySecondsLeft: number | null;
   isReconnecting: boolean;
   isOpponentReconnecting: boolean;
+  isAiThinking: boolean;
+  isInvitingAi: boolean;
   showInviteModal: boolean;
   onOpenInviteModal: () => void;
   onCloseInviteModal: () => void;
+  onInviteAi: (difficulty: AiDifficulty) => Promise<boolean>;
   onMove: (from: string, to: string, promotion?: PromotionPiece) => void;
   onEndGame: () => void;
   onLeaveGame: () => void;
 }
+
+const AI_DIFFICULTY_OPTIONS: Array<{ value: AiDifficulty; label: string }> = [
+  { value: 'easy', label: 'Fácil' },
+  { value: 'medium', label: 'Medio' },
+  { value: 'hard', label: 'Difícil' },
+];
+
+const DIFFICULTY_LABELS: Record<AiDifficulty, string> = {
+  easy: 'Fácil',
+  medium: 'Medio',
+  hard: 'Difícil',
+};
 
 function formatCountdown(totalSeconds: number): string {
   const minutes = Math.floor(totalSeconds / 60);
@@ -41,14 +57,20 @@ export function GameScreen({
   inactivitySecondsLeft,
   isReconnecting,
   isOpponentReconnecting,
+  isAiThinking,
+  isInvitingAi,
   showInviteModal,
   onOpenInviteModal,
   onCloseInviteModal,
+  onInviteAi,
   onMove,
   onEndGame,
   onLeaveGame,
 }: GameScreenProps) {
   const [confirmingExit, setConfirmingExit] = useState(false);
+  const [showAiPanel, setShowAiPanel] = useState(false);
+  const [selectedDifficulty, setSelectedDifficulty] =
+    useState<AiDifficulty>('medium');
   const confirmTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -59,41 +81,53 @@ export function GameScreen({
     };
   }, []);
 
+  useEffect(() => {
+    if (gameState.status !== 'waiting') {
+      setShowAiPanel(false);
+    }
+  }, [gameState.status]);
+
   const inviteUrl = `${window.location.origin}/sala/${roomId}`;
   const canMove =
     !isReconnecting &&
     !isOpponentReconnecting &&
+    !isAiThinking &&
     gameState.status === 'playing' &&
     gameState.turn === color;
 
   const turnLabel = (() => {
     if (isReconnecting) return 'Reconectando...';
     if (isOpponentReconnecting) return 'Esperando reconexión';
+    if (isAiThinking) return 'IA pensando...';
     if (gameState.status === 'waiting') return 'Esperando oponente';
     if (gameState.status === 'finished') return 'Partida finalizada';
     return gameState.turn === color ? 'Tu turno' : 'Turno del oponente';
   })();
 
-  const activeNotice =
-    isReconnecting
+  const roleSummary =
+    gameState.opponentType === 'ai' && gameState.aiDifficulty
+      ? `${color === 'w' ? 'Blancas' : 'Negras'} · vs IA (${DIFFICULTY_LABELS[gameState.aiDifficulty]})`
+      : `${color === 'w' ? 'Blancas' : 'Negras'} · ${role === 'host' ? 'Anfitrión' : 'Invitado'}`;
+
+  const activeNotice = isReconnecting
+    ? {
+        message: systemNotice ?? 'Conexión interrumpida. Reconectando...',
+        tone: 'warning' as const,
+      }
+    : inactivitySecondsLeft !== null
       ? {
-          message: systemNotice ?? 'Conexión interrumpida. Reconectando...',
+          message: `Sin movimientos recientes. La sala se cerrará en ${formatCountdown(inactivitySecondsLeft)} si no hay jugadas.`,
           tone: 'warning' as const,
         }
-      : inactivitySecondsLeft !== null
+      : systemNotice
         ? {
-            message: `Sin movimientos recientes. La sala se cerrará en ${formatCountdown(inactivitySecondsLeft)} si no hay jugadas.`,
-            tone: 'warning' as const,
+            message: systemNotice,
+            tone:
+              gameState.inCheck || isOpponentReconnecting
+                ? ('warning' as const)
+                : ('info' as const),
           }
-        : systemNotice
-          ? {
-              message: systemNotice,
-              tone:
-                gameState.inCheck || isOpponentReconnecting
-                  ? ('warning' as const)
-                  : ('info' as const),
-            }
-          : null;
+        : null;
 
   function resetConfirm() {
     setConfirmingExit(false);
@@ -124,6 +158,13 @@ export function GameScreen({
     }
   }
 
+  async function handleConfirmInviteAi() {
+    const ok = await onInviteAi(selectedDifficulty);
+    if (ok) {
+      setShowAiPanel(false);
+    }
+  }
+
   const exitLabel =
     role === 'host'
       ? confirmingExit
@@ -136,25 +177,96 @@ export function GameScreen({
   return (
     <main className="flex min-h-full flex-col items-center justify-center px-4 py-6">
       <div className="flex w-full max-w-[min(88vw,560px)] flex-col items-center gap-4">
-        <header className="flex w-full items-center justify-between gap-3 text-sm">
-          <span className="text-zinc-400">
-            {color === 'w' ? 'Blancas' : 'Negras'} ·{' '}
-            {role === 'host' ? 'Anfitrión' : 'Invitado'}
-          </span>
+        <header className="flex w-full flex-wrap items-center justify-between gap-2 text-sm">
+          <span className="text-zinc-400">{roleSummary}</span>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
             {role === 'host' && gameState.status === 'waiting' && (
-              <button
-                type="button"
-                onClick={onOpenInviteModal}
-                className="rounded-lg border border-zinc-700 px-3 py-1 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-zinc-900"
-              >
-                Enlace
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAiPanel(false);
+                    onOpenInviteModal();
+                  }}
+                  className="rounded-lg border border-zinc-700 px-3 py-1 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-zinc-900"
+                >
+                  Enlace
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAiPanel((current) => !current)}
+                  aria-expanded={showAiPanel}
+                  className={`rounded-lg border px-3 py-1 text-xs font-medium transition ${
+                    showAiPanel
+                      ? 'border-zinc-400 bg-zinc-800 text-zinc-100'
+                      : 'border-zinc-700 text-zinc-200 hover:border-zinc-500 hover:bg-zinc-900'
+                  }`}
+                >
+                  Invitar IA
+                </button>
+              </>
             )}
             <span className="font-medium text-zinc-100">{turnLabel}</span>
           </div>
         </header>
+
+        {role === 'host' && gameState.status === 'waiting' && showAiPanel && (
+          <section
+            aria-label="Seleccionar nivel de IA"
+            className="w-full rounded-xl border border-zinc-800 bg-zinc-900/95 p-4"
+          >
+            <fieldset disabled={isInvitingAi}>
+              <legend className="text-xs font-medium text-zinc-300">
+                Nivel del agente IA
+              </legend>
+              <div className="mt-3 grid grid-cols-3 gap-2">
+                {AI_DIFFICULTY_OPTIONS.map(({ value, label }) => {
+                  const checked = selectedDifficulty === value;
+                  return (
+                    <label
+                      key={value}
+                      className={`flex cursor-pointer items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                        checked
+                          ? 'border-zinc-300 bg-zinc-800 text-zinc-100'
+                          : 'border-zinc-700 bg-zinc-950/60 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="ai-difficulty"
+                        value={value}
+                        checked={checked}
+                        onChange={() => setSelectedDifficulty(value)}
+                        className="accent-zinc-100"
+                      />
+                      <span>{label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </fieldset>
+
+            <div className="mt-3 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAiPanel(false)}
+                disabled={isInvitingAi}
+                className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-400 transition hover:border-zinc-500 hover:text-zinc-200 disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmInviteAi()}
+                disabled={isInvitingAi}
+                className="rounded-lg bg-zinc-100 px-3.5 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-white disabled:opacity-60"
+              >
+                {isInvitingAi ? 'Iniciando...' : 'Jugar contra IA'}
+              </button>
+            </div>
+          </section>
+        )}
 
         {activeNotice && (
           <SystemNotice

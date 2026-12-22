@@ -4,6 +4,7 @@ import {
   type TypedClientSocket,
 } from '../services/socket';
 import type {
+  AiDifficulty,
   GameStatePayload,
   InactivityWarningPayload,
   PieceColor,
@@ -58,7 +59,10 @@ function ensureSocketConnected(socket: TypedClientSocket): Promise<void> {
 }
 
 function sendBeaconExit(roomId: string, token: string): void {
-  if (typeof navigator === 'undefined' || typeof navigator.sendBeacon !== 'function') {
+  if (
+    typeof navigator === 'undefined' ||
+    typeof navigator.sendBeacon !== 'function'
+  ) {
     return;
   }
 
@@ -80,6 +84,8 @@ export function useChessRoom() {
   const [isConnecting, setIsConnecting] = useState(false);
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [isOpponentReconnecting, setIsOpponentReconnecting] = useState(false);
+  const [isAiThinking, setIsAiThinking] = useState(false);
+  const [isInvitingAi, setIsInvitingAi] = useState(false);
   const [systemNotice, setSystemNotice] = useState<string | null>(null);
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [inactivityClosesAt, setInactivityClosesAt] = useState<number | null>(
@@ -109,6 +115,8 @@ export function useChessRoom() {
     setIsConnecting(false);
     setIsReconnecting(false);
     setIsOpponentReconnecting(false);
+    setIsAiThinking(false);
+    setIsInvitingAi(false);
     setSystemNotice(notice);
 
     if (window.location.pathname !== '/') {
@@ -271,8 +279,13 @@ export function useChessRoom() {
       setSystemNotice(payload.notice);
     };
 
+    const handleAiThinking = (payload: { thinking: boolean }) => {
+      setIsAiThinking(payload.thinking);
+    };
+
     const handleGameState = (state: GameStatePayload) => {
       setIsOpponentReconnecting(false);
+      setIsAiThinking(false);
       setActiveRoom((current) =>
         current
           ? {
@@ -311,6 +324,7 @@ export function useChessRoom() {
 
       isReconnectingRef.current = true;
       setIsReconnecting(true);
+      setIsAiThinking(false);
       setSystemNotice('Conexión interrumpida. Reconectando...');
 
       if (reason === 'io server disconnect') {
@@ -330,6 +344,7 @@ export function useChessRoom() {
     socket.on('room:guest_left', handleGuestLeft);
     socket.on('room:opponent_reconnecting', handleOpponentReconnecting);
     socket.on('room:opponent_reconnected', handleOpponentReconnected);
+    socket.on('room:ai_thinking', handleAiThinking);
     socket.on('game:state', handleGameState);
     socket.on('room:inactivity_warning', handleInactivityWarning);
     socket.on('room:closed', handleRoomClosed);
@@ -342,6 +357,7 @@ export function useChessRoom() {
       socket.off('room:guest_left', handleGuestLeft);
       socket.off('room:opponent_reconnecting', handleOpponentReconnecting);
       socket.off('room:opponent_reconnected', handleOpponentReconnected);
+      socket.off('room:ai_thinking', handleAiThinking);
       socket.off('game:state', handleGameState);
       socket.off('room:inactivity_warning', handleInactivityWarning);
       socket.off('room:closed', handleRoomClosed);
@@ -380,6 +396,7 @@ export function useChessRoom() {
           setShowInviteModal(false);
           setIsReconnecting(false);
           setIsOpponentReconnecting(false);
+          setIsAiThinking(false);
           setSystemNotice(response.state.notice ?? null);
           applyInactivityWarning(response.inactivityWarning);
           setIsConnecting(false);
@@ -452,6 +469,7 @@ export function useChessRoom() {
         });
         setIsReconnecting(false);
         setIsOpponentReconnecting(false);
+        setIsAiThinking(false);
         setSystemNotice(response.state.notice ?? null);
         setShowInviteModal(true);
         setIsConnecting(false);
@@ -465,6 +483,42 @@ export function useChessRoom() {
       );
     }
   }, [getSocket]);
+
+  const inviteAi = useCallback((difficulty: AiDifficulty): Promise<boolean> => {
+    const current = activeRoomRef.current;
+    const socket = socketRef.current;
+    if (!current || current.role !== 'host' || !socket?.connected) {
+      return Promise.resolve(false);
+    }
+
+    setIsInvitingAi(true);
+    return new Promise((resolve) => {
+      socket.emit(
+        'room:invite_ai',
+        { roomId: current.roomId, difficulty },
+        (response) => {
+          setIsInvitingAi(false);
+          if (!response.ok) {
+            setSystemNotice(response.message);
+            resolve(false);
+            return;
+          }
+
+          setShowInviteModal(false);
+          setActiveRoom((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  gameState: response.state,
+                }
+              : null
+          );
+          setSystemNotice(response.state.notice ?? null);
+          resolve(true);
+        }
+      );
+    });
+  }, []);
 
   const makeMove = useCallback(
     (from: string, to: string, promotion?: PromotionPiece) => {
@@ -519,12 +573,15 @@ export function useChessRoom() {
     isConnecting,
     isReconnecting,
     isOpponentReconnecting,
+    isAiThinking,
+    isInvitingAi,
     systemNotice,
     inactivitySecondsLeft,
     showInviteModal,
     openInviteModal: () => setShowInviteModal(true),
     closeInviteModal: () => setShowInviteModal(false),
     createRoom,
+    inviteAi,
     makeMove,
     endGame,
     leaveGame,

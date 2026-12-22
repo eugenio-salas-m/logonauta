@@ -72,12 +72,16 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
 ### ADR-011: Identidad visual SVG unificada y botón principal icónico
 - **Estado:** Aceptado y vigente.
 - **Contexto:** Consolidar una marca visual coherente entre la UI React, el favicon y los iconos instalables de la PWA sin agregar dependencias ni ruido visual.
-- **Decisión:** Adoptar el isotipo SVG oficial (`#0F172A`, `#0EA5E9`, `#F97316`, `#FFFFFF`) en `client/public/favicon.svg` y en el componente reutilizable `AppLogo.tsx` (mostrado en `HomeScreen.tsx` y en versión discreta `24×24` en el encabezado de `GameScreen.tsx`), regenerar `icon-192.png` e `icon-512.png` desde la misma geometría vectorial para `manifest.webmanifest` / `apple-touch-icon`, y convertir el botón principal de `HomeScreen.tsx` en un botón icónico con el Caballo blanco de `ChessPieceSvg.tsx` (`type="n"`) con `aria-label="Jugar"` y texto oculto `sr-only`.
+- **Decisión:** Adoptar el isotipo SVG oficial (`#0F172A`, `#0EA5E9`, `#F97316`, `#FFFFFF`) en `client/public/favicon.svg` y en el componente reutilizable `AppLogo.tsx` (mostrado de forma discreta `24×24` en el encabezado de `GameScreen.tsx`), regenerar `icon-192.png` e `icon-512.png` desde la misma geometría vectorial para `manifest.webmanifest` / `apple-touch-icon` (con cache-busting `?v=2` en `client/index.html`), y convertir el botón principal de `HomeScreen.tsx` en el único control visible mediante el Caballo blanco de `ChessPieceSvg.tsx` (`type="n"`) con `aria-label="Jugar"` y texto oculto `sr-only`.
 - **Consecuencias:** Identidad consistente en navegador, móvil y PWA manteniendo intactas las políticas de `Cache-Control` y el minimalismo del MVP.
 
 ---
 
 ## Changelog técnico
+
+### v1.3.1 — Ajuste de minimalismo en pantalla inicial y cache-busting de iconos
+- **Pantalla inicial (`HomeScreen.tsx`):** Retirado `AppLogo` para dejar exclusivamente el botón principal icónico (Caballo blanco con `aria-label="Jugar"` y `sr-only`) y `SystemNotice` si corresponde, manteniendo `AppLogo` (`24×24`) en `GameScreen.tsx`.
+- **Cache-busting (`client/index.html`):** Agregado `?v=2` a `/favicon.svg?v=2` y `/icon-512.png?v=2` (`apple-touch-icon`) para invalidar caché de navegadores y borde Cloudflare.
 
 ### v1.3.0 — Identidad visual SVG y botón «Jugar» icónico
 - **Marca y PWA (`favicon.svg`, `AppLogo.tsx`, `icon-192.png`, `icon-512.png`, `index.html`):** Nuevo isotipo SVG oficial aplicado en favicon, iconos PWA rasterizados con antialiasing, `apple-touch-icon`, `HomeScreen.tsx` y encabezado discreto (`24×24`) de `GameScreen.tsx`.

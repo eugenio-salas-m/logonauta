@@ -1,4 +1,3 @@
-import { AppLogo } from './AppLogo';
 import { ChessPieceSvg } from './ChessPieceSvg';
 import { SystemNotice } from './SystemNotice';
 
@@ -17,9 +16,7 @@ export function HomeScreen({
 
   return (
     <main className="flex min-h-full flex-col items-center justify-center px-4 py-8">
-      <div className="flex w-full max-w-sm flex-col items-center gap-8">
-        <AppLogo className="h-20 w-20 drop-shadow-lg" />
-
+      <div className="flex w-full max-w-sm flex-col items-center gap-6">
         {systemNotice && <SystemNotice message={systemNotice} />}
 
         <button

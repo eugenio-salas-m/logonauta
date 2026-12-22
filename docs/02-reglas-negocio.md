@@ -11,7 +11,7 @@ Este documento especifica el comportamiento funcional exacto implementado en `se
    - No existe historial de jugadas ni reloj de ajedrez.
    - **Cero sugerencias de jugadas:** `ChessBoard.tsx` nunca muestra puntos de casillas legales, flechas ni historial del último movimiento. Solo marca con un borde sutil la casilla de la pieza propia actualmente seleccionada.
    - **Sin chat:** La única comunicación escrita visible en pantalla son los avisos del sistema (`SystemNotice.tsx`).
-3. **Entrada mínima e identidad visual:** La pantalla inicial (`/`) conserva un diseño minimalista mostrando el isotipo SVG oficial (`AppLogo.tsx`), el único botón principal con el ícono de Caballo blanco (`ChessPieceSvg` `type="n"`, texto oculto `sr-only` y `aria-label="Jugar"`) y, si corresponde, el aviso del sistema tras una redirección o cierre previo. En `GameScreen.tsx`, `AppLogo` se muestra de forma discreta (`24×24`) junto al indicador de rol en el encabezado.
+3. **Entrada mínima e identidad visual:** La pantalla inicial (`/`) conserva un diseño estrictamente minimalista mostrando únicamente el botón principal con el ícono de Caballo blanco (`ChessPieceSvg` `type="n"`, texto oculto `sr-only` y `aria-label="Jugar"`) y, si corresponde, el aviso del sistema (`SystemNotice`) tras una redirección o cierre previo. En `GameScreen.tsx`, `AppLogo` se muestra de forma discreta (`24×24`) junto al indicador de rol en el encabezado.
 4. **Enlaces a salas cerradas o inválidas:** Si un usuario abre `/sala/:roomId` de una partida inexistente, ya cerrada o llena, el cliente limpia la URL con `window.history.replaceState({}, '', '/')`, regresa a `/` y muestra el aviso del sistema correspondiente.
 
 ---

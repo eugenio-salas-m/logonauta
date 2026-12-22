@@ -38,6 +38,15 @@ interface GeminiApiResponse {
   }>;
 }
 
+interface EvaluatedMove {
+  move: Move;
+  uci: string;
+  isCheckmate: boolean;
+  allowsMateIn1: boolean;
+  netMaterialDelta: number;
+  score: number;
+}
+
 const PIECE_VALUES: Record<string, number> = {
   p: 1,
   n: 3,
@@ -48,6 +57,8 @@ const PIECE_VALUES: Record<string, number> = {
 };
 
 const CENTER_SQUARES = new Set(['d4', 'e4', 'd5', 'e5']);
+const EXTENDED_CENTER_SQUARES = new Set(['c4', 'f4', 'c5', 'f5', 'c6', 'd6', 'e6', 'f6']);
+const MAX_CANDIDATES_FOR_PROMPT = 20;
 
 const DIFFICULTY_INSTRUCTIONS: Record<
   AiDifficulty,
@@ -60,24 +71,24 @@ const DIFFICULTY_INSTRUCTIONS: Record<
 > = {
   easy: {
     stylePrompt:
-      'Juega con nivel principiante (aprox. 800 Elo). Elige jugadas legales simples y naturales sin buscar tácticas profundas.',
-    temperature: 0.9,
-    thinkingBudget: 0,
-    maxOutputTokens: 128,
+      'Juega con nivel principiante coherente (aprox. 900–1000 Elo). Elige jugadas naturales de desarrollo, control básico del centro y capturas obvias. Evita colgar tu dama o torres gratis en 1 jugada salvo imprecisiones menores propias de un principiante.',
+    temperature: 0.55,
+    thinkingBudget: 128,
+    maxOutputTokens: 256,
   },
   medium: {
     stylePrompt:
-      'Juega con nivel intermedio de club (aprox. 1500 Elo). Desarrolla piezas, evita regalar material y aprovecha tácticas claras de 1-2 jugadas.',
-    temperature: 0.4,
-    thinkingBudget: 256,
-    maxOutputTokens: 512,
+      'Juega con nivel intermedio de club (aprox. 1500 Elo). Desarrolla piezas, protege tus piezas indefensas, evita regalar material y aprovecha tácticas claras de 1-2 jugadas.',
+    temperature: 0.35,
+    thinkingBudget: 512,
+    maxOutputTokens: 768,
   },
   hard: {
     stylePrompt:
-      'Juega al máximo nivel táctico y posicional posible. Evalúa amenazas, capturas, seguridad del rey y actividad de piezas antes de responder.',
-    temperature: 0.1,
-    thinkingBudget: 1024,
-    maxOutputTokens: 1536,
+      'Juega al máximo nivel táctico y posicional posible. Antes de responder, aplica obligatoriamente esta lista de verificación: 1) Mates en 1 propios o amenazas de mate rival; 2) Piezas colgadas propias que debas defender y piezas rivales indefensas que puedas capturar; 3) Control del centro (d4, e4, d5, e5) y desarrollo activo de piezas; 4) Seguridad del rey y estructura de peones.',
+    temperature: 0.05,
+    thinkingBudget: 2048,
+    maxOutputTokens: 2560,
   },
 };
 
@@ -92,54 +103,132 @@ function toPromotionPiece(value: string | undefined): PromotionPiece | undefined
   return undefined;
 }
 
-function chooseFallbackMove(
-  fen: string,
-  legalMoves: Move[],
-  difficulty: AiDifficulty
-): Move {
-  if (difficulty === 'easy' || legalMoves.length === 1) {
-    const index = Math.floor(Math.random() * legalMoves.length);
-    return legalMoves[index];
-  }
-
-  let bestScore = Number.NEGATIVE_INFINITY;
-  let bestCandidates: Move[] = [];
+function evaluateLegalMoves(fen: string, legalMoves: Move[]): EvaluatedMove[] {
+  const probe = new Chess(fen);
+  const evaluated: EvaluatedMove[] = [];
 
   for (const move of legalMoves) {
-    let score = 0;
+    const uci = toUci(move);
+    const immediateGain =
+      (move.captured ? PIECE_VALUES[move.captured] ?? 1 : 0) +
+      (move.promotion ? (PIECE_VALUES[move.promotion] ?? 5) - 1 : 0);
 
-    if (move.captured) {
-      const capturedVal = PIECE_VALUES[move.captured] ?? 1;
-      const attackerVal = PIECE_VALUES[move.piece] ?? 1;
-      score += capturedVal * 10 - attackerVal;
+    probe.move({
+      from: move.from,
+      to: move.to,
+      promotion: move.promotion,
+    });
+
+    const isCheckmate = probe.isCheckmate();
+    const givesCheck = probe.inCheck();
+
+    let allowsMateIn1 = false;
+    let worstOpponentGain = 0;
+
+    if (!isCheckmate) {
+      const replies = probe.moves({ verbose: true });
+      for (const reply of replies) {
+        if (reply.san.endsWith('#')) {
+          allowsMateIn1 = true;
+          break;
+        }
+        const replyGain =
+          (reply.captured ? PIECE_VALUES[reply.captured] ?? 1 : 0) +
+          (reply.promotion ? (PIECE_VALUES[reply.promotion] ?? 5) - 1 : 0);
+        if (replyGain > worstOpponentGain) {
+          worstOpponentGain = replyGain;
+        }
+      }
     }
 
-    if (move.promotion) {
-      score += (PIECE_VALUES[move.promotion] ?? 5) * 10;
+    probe.undo();
+
+    const netMaterialDelta = isCheckmate
+      ? 100
+      : immediateGain - worstOpponentGain;
+
+    let score = netMaterialDelta * 10;
+    if (isCheckmate) score += 10000;
+    if (allowsMateIn1) score -= 9000;
+    if (givesCheck) score += 1.5;
+    if (CENTER_SQUARES.has(move.to)) score += 1.2;
+    else if (EXTENDED_CENTER_SQUARES.has(move.to)) score += 0.5;
+    if (move.isKingsideCastle() || move.isQueensideCastle()) score += 1.5;
+    if ((move.piece === 'n' || move.piece === 'b') && move.from[1] === '8') {
+      score += 0.8;
     }
 
-    if (CENTER_SQUARES.has(move.to)) {
-      score += 2;
-    }
-
-    const probe = new Chess(fen);
-    probe.move({ from: move.from, to: move.to, promotion: move.promotion });
-    if (probe.isCheckmate()) {
-      score += 10000;
-    } else if (probe.inCheck()) {
-      score += 4;
-    }
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestCandidates = [move];
-    } else if (score === bestScore) {
-      bestCandidates.push(move);
-    }
+    evaluated.push({
+      move,
+      uci,
+      isCheckmate,
+      allowsMateIn1,
+      netMaterialDelta,
+      score,
+    });
   }
 
-  const index = Math.floor(Math.random() * bestCandidates.length);
-  return bestCandidates[index];
+  evaluated.sort((a, b) => b.score - a.score);
+  return evaluated;
+}
+
+function filterCandidatesForPrompt(
+  evaluated: EvaluatedMove[],
+  difficulty: AiDifficulty
+): { instantMove?: Move; candidates: EvaluatedMove[] } {
+  if (evaluated.length === 1) {
+    return { instantMove: evaluated[0].move, candidates: evaluated };
+  }
+
+  if (difficulty === 'easy') {
+    // En Fácil mantenemos variedad natural pero filtramos colgar la dama gratis o mate en 1 si hay alternativas
+    const reasonable = evaluated.filter(
+      (entry) => !entry.allowsMateIn1 && entry.netMaterialDelta > -7
+    );
+    const pool = reasonable.length > 0 ? reasonable : evaluated;
+    return { candidates: pool };
+  }
+
+  // En Medio y Difícil: mate en 1 inmediato sin esperar llamada de red
+  const mateIn1 = evaluated.find((entry) => entry.isCheckmate);
+  if (mateIn1) {
+    return { instantMove: mateIn1.move, candidates: [mateIn1] };
+  }
+
+  // Filtrar jugadas que permiten mate en 1 rival
+  const noMateAllowed = evaluated.filter((entry) => !entry.allowsMateIn1);
+  const safeFromMate = noMateAllowed.length > 0 ? noMateAllowed : evaluated;
+
+  // Filtrar blunders evidentes de material (perder pieza menor, torre o dama limpiamente en 1 jugada)
+  const noMaterialBlunder = safeFromMate.filter(
+    (entry) => entry.netMaterialDelta > -3
+  );
+  const filtered =
+    noMaterialBlunder.length > 0 ? noMaterialBlunder : safeFromMate;
+
+  return {
+    candidates: filtered.slice(0, MAX_CANDIDATES_FOR_PROMPT),
+  };
+}
+
+function chooseFallbackMove(
+  candidates: EvaluatedMove[],
+  difficulty: AiDifficulty
+): Move {
+  if (candidates.length === 1) {
+    return candidates[0].move;
+  }
+
+  if (difficulty === 'easy') {
+    const topSlice = candidates.slice(0, Math.min(8, candidates.length));
+    const index = Math.floor(Math.random() * topSlice.length);
+    return topSlice[index].move;
+  }
+
+  const bestScore = candidates[0].score;
+  const bestTier = candidates.filter((entry) => entry.score >= bestScore - 0.5);
+  const index = Math.floor(Math.random() * bestTier.length);
+  return bestTier[index].move;
 }
 
 function extractMoveFromGeminiJson(data: GeminiApiResponse): string | null {
@@ -191,12 +280,27 @@ export class GeminiChessAgent {
       throw new Error('NO_LEGAL_MOVES');
     }
 
-    const legalMap = new Map<string, Move>();
-    const legalUciList: string[] = [];
-    for (const move of legalMoves) {
-      const uci = toUci(move);
-      legalMap.set(uci, move);
-      legalUciList.push(uci);
+    const evaluated = evaluateLegalMoves(request.fen, legalMoves);
+    const { instantMove, candidates } = filterCandidatesForPrompt(
+      evaluated,
+      request.difficulty
+    );
+
+    if (instantMove) {
+      return {
+        from: instantMove.from,
+        to: instantMove.to,
+        promotion: toPromotionPiece(instantMove.promotion),
+        usedFallback: false,
+        latencyMs: Date.now() - startedAt,
+      };
+    }
+
+    const candidateMap = new Map<string, Move>();
+    const candidateUciList: string[] = [];
+    for (const entry of candidates) {
+      candidateMap.set(entry.uci, entry.move);
+      candidateUciList.push(entry.uci);
     }
 
     const deadlineAt = startedAt + this.timeoutMs;
@@ -217,7 +321,7 @@ export class GeminiChessAgent {
       const callResult = await this.callGeminiOnce({
         fen: request.fen,
         difficulty: request.difficulty,
-        legalUciList,
+        candidateUciList,
         invalidMoveFeedback,
         timeoutMs: remainingMs,
         callerSignal: request.signal,
@@ -233,7 +337,7 @@ export class GeminiChessAgent {
       }
 
       const selectedMove = callResult.uci
-        ? legalMap.get(callResult.uci)
+        ? candidateMap.get(callResult.uci)
         : undefined;
 
       if (selectedMove) {
@@ -257,11 +361,7 @@ export class GeminiChessAgent {
       throw createAbortError();
     }
 
-    const fallback = chooseFallbackMove(
-      request.fen,
-      legalMoves,
-      request.difficulty
-    );
+    const fallback = chooseFallbackMove(candidates, request.difficulty);
     const latencyMs = Date.now() - startedAt;
 
     logger.warning(
@@ -289,7 +389,7 @@ export class GeminiChessAgent {
   private async callGeminiOnce(params: {
     fen: string;
     difficulty: AiDifficulty;
-    legalUciList: string[];
+    candidateUciList: string[];
     invalidMoveFeedback?: string;
     timeoutMs: number;
     callerSignal: AbortSignal;
@@ -314,13 +414,13 @@ export class GeminiChessAgent {
 
     try {
       const retryNote = params.invalidMoveFeedback
-        ? `\nTu respuesta anterior ("${params.invalidMoveFeedback}") no es válida. Debes elegir EXACTAMENTE una jugada de la lista legal.`
+        ? `\nTu respuesta anterior ("${params.invalidMoveFeedback}") no está en la lista permitida. Debes elegir EXACTAMENTE una jugada de la lista proporcionada.`
         : '';
 
       const userPrompt = [
         `Posición actual (FEN): ${params.fen}`,
         'Juegas con piezas negras (b).',
-        `Jugadas legales en formato UCI (elige exactamente una): ${params.legalUciList.join(', ')}`,
+        `Jugadas legales candidatas en formato UCI (ordenadas por prioridad táctica; elige exactamente una): ${params.candidateUciList.join(', ')}`,
         'Responde únicamente en JSON con el formato {"move": "<uci>"}.',
         retryNote,
       ]

@@ -66,7 +66,7 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
 ### ADR-010: Agente IA en backend con Gemini API (`fetch` nativo + JSON estructurado + fallback + `AbortController`)
 - **Estado:** Aceptado y vigente.
 - **Contexto:** Permitir jugar contra una IA en 3 niveles (*Fácil*, *Medio*, *Difícil*) sin exponer `GEMINI_API_KEY` al cliente ni añadir dependencias pesadas al contenedor.
-- **Decisión:** Invocar la Gemini REST API (`v1beta/models/{model}:generateContent`, default `gemini-2.5-flash`) desde `server/src/ai/geminiAgent.ts` usando `fetch` nativo de Node 22 con cabecera `x-goog-api-key`, esquema JSON estricto (`responseSchema`), lista explícita de jugadas legales UCI en el prompt, validación con `chess.js`, cancelación con `AbortController` al destruir salas, tope `MAX_ACTIVE_AI_ROOMS` (`50`) y fallback heurístico local ante timeout (`GEMINI_TIMEOUT_MS = 12000`) o jugada ilegal.
+- **Decisión:** Invocar la Gemini REST API (`v1beta/models/{model}:generateContent`, default `gemini-2.5-flash`) desde `server/src/ai/geminiAgent.ts` usando `fetch` nativo de Node 22 con cabecera `x-goog-api-key`, esquema JSON estricto (`responseSchema`), perfiles calibrados por dificultad (`easy` con `temperature: 0.55` / `thinkingBudget: 128`, `medium` con `0.35` / `512`, `hard` con `0.05` / `2048` + checklist táctico obligatorio), filtro previo ligero con `chess.js` en `medium`/`hard` (detección inmediata de mate en 1 y filtrado de blunders evidentes de material antes de invocar al LLM), validación con `chess.js`, cancelación con `AbortController` al destruir salas, tope `MAX_ACTIVE_AI_ROOMS` (`50`) y fallback heurístico local ante timeout (`GEMINI_TIMEOUT_MS = 12000`) o jugada ilegal.
 - **Consecuencias:** La API key permanece custodiada en Secret Manager/backend, la partida nunca se congela por fallos del LLM y no quedan peticiones huérfanas en RAM al cerrarse una sala.
 
 ### ADR-011: Identidad visual SVG unificada y botón principal icónico
@@ -78,6 +78,11 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
 ---
 
 ## Changelog técnico
+
+### v1.3.2 — Calibración de niveles IA y filtro táctico previo con `chess.js`
+- **Nivel Fácil (`geminiAgent.ts`):** Reducida la temperatura de `0.9` a `0.55`, agregado `thinkingBudget: 128` y refinado el prompt para juego principiante coherente (evitando regalar la dama gratis en 1 jugada salvo imprecisiones leves) y fallback menos ruidoso.
+- **Nivel Difícil (`geminiAgent.ts`):** Ajustada la temperatura a `0.05`, incrementado `thinkingBudget` a `2048` en Gemini 2.5 y añadido checklist táctico obligatorio en `systemInstruction` (mates en 1, piezas colgadas propias/rivales, control del centro y desarrollo).
+- **Filtro previo ligero (`chess.js`):** En `medium` y `hard`, evaluación táctica previa en 1 jugada para ejecutar mate en 1 inmediato, descartar jugadas que permiten mate en 1 rival o blunders graves de material (`Δ ≤ -3` si hay alternativas seguras) y priorizar las candidatas enviadas a Gemini.
 
 ### v1.3.1 — Ajuste de minimalismo en pantalla inicial y cache-busting de iconos
 - **Pantalla inicial (`HomeScreen.tsx`):** Retirado `AppLogo` para dejar exclusivamente el botón principal icónico (Caballo blanco con `aria-label="Jugar"` y `sr-only`) y `SystemNotice` si corresponde, manteniendo `AppLogo` (`24×24`) en `GameScreen.tsx`.

@@ -1,0 +1,121 @@
+# 03 — Protocolo WebSocket (Socket.io) y Endpoints HTTP
+
+Contratos tipados definidos de forma simétrica en `server/src/types/socket.ts` y `client/src/types/socket.ts`.
+
+---
+
+## 1. Configuración de transporte
+
+- **Servidor (`server/src/index.ts`):** `pingInterval: 25000` ms, `pingTimeout: 20000` ms. En desarrollo habilita CORS para `CLIENT_ORIGIN`; en producción opera same-origin.
+- **Cliente (`client/src/services/socket.ts`):** `autoConnect: false`, `reconnection: true`, `reconnectionAttempts: 12`, `reconnectionDelay: 500` ms, `reconnectionDelayMax: 2500` ms, `transports: ['websocket', 'polling']`.
+
+---
+
+## 2. Eventos Cliente → Servidor (`ClientToServerEvents`)
+
+| Evento | Payload entrada | Respuesta `ack` | Efectos y validaciones |
+| :--- | :--- | :--- | :--- |
+| `room:create` | *(ninguno)* | `RoomCreateResponse` | Verifica `MAX_ACTIVE_ROOMS`. Si el socket ya estaba en otra sala, la abandona primero (`previousDisconnect`). Crea sala en RAM, inicia timer de inactividad (30 min), une al socket a la sala y devuelve `{ ok: true, roomId, role: 'host', color: 'w', reconnectToken, state }`. |
+| `room:join` | `{ roomId: string }` | `RoomJoinResponse` | Valida formato (`/^[A-Za-z0-9_-]{6,32}$/`) y existencia (`ROOM_NOT_FOUND`). Rechaza al propio anfitrión o terceros (`ROOM_FULL`, incluso durante la gracia de 20 s del invitado). Re-join del mismo `guestSocketId` es idempotente. Si venía de otra sala, notifica al oponente previo. Asigna `guest` (`b`), genera `guestToken`, notifica `room:guest_joined` al anfitrión y devuelve estado + `inactivityWarning` si está activa. |
+| `room:reconnect` | `{ roomId: string, token: string }` | `RoomReconnectResponse` | Valida `roomId` y formato de `token` (`/^[A-Za-z0-9_-]{16,64}$/`). Compara en tiempo constante con `hostToken` o `guestToken`. Cancela el timer de gracia (`hostDisconnectTimer` o `guestDisconnectTimer`), desconecta el socket previo si seguía abierto, reincorpora el nuevo socket a la sala, notifica `room:opponent_reconnected` al oponente y devuelve estado + `inactivityWarning`. |
+| `room:leave` | `{ roomId: string }` | `RoomLeaveResponse` *(opcional)* | Exclusivo para el invitado (`FORBIDDEN` si no es `guestSocketId`). Libera inmediatamente el asiento (`guestSocketId = null`, `guestToken = null`), pasa `status` a `'waiting'` (si no estaba `'finished'`), ejecuta `socket.leave(roomId)` y emite `room:guest_left` al anfitrión manteniendo el `FEN`. |
+| `game:move` | `{ roomId: string, from: string, to: string, promotion?: 'q' \| 'r' \| 'b' \| 'n' }` | `GameMoveResponse` | Validación defensiva previa en `registerHandlers.ts`: objeto no nulo, `from`/`to` en `/^[a-h][1-8]$/`, `promotion` opcional válida (`INVALID_PAYLOAD` si falla). Verifica pertenencia, partida activa, ambos jugadores conectados, turno y legalidad en `chess.js`. Si es válida, reinicia timers 30+2 min, evalúa fin de partida y emite `game:state` a la sala. |
+| `game:end` | `{ roomId: string }` | *(sin ack)* | Exclusivo para el anfitrión (`room.hostSocketId === socket.id`); ignorado si lo envía un invitado. Destruye la sala (`ENDED_BY_HOST`), limpia los 4 timers, emite `room:closed` a ambos participantes y expulsa los sockets de la sala (`socketsLeave`). |
+| `disconnect` | *(nativo de Socket.io: `reason`)* | — | Si `reason === 'client namespace disconnect'`: salida inmediata (destruye sala si anfitrión; libera puesto si invitado). En cualquier otro corte de transporte (`transport close`, `ping timeout`, etc.): inicia ventana de gracia de 20 s y emite `room:opponent_reconnecting` al oponente. |
+
+---
+
+## 3. Eventos Servidor → Cliente (`ServerToClientEvents`)
+
+| Evento | Payload | Comportamiento en el cliente (`useChessRoom.ts`) |
+| :--- | :--- | :--- |
+| `room:guest_joined` | `{ status: RoomStatus, notice: string }` | Actualiza `status` (normalmente a `'playing'`), limpia `isOpponentReconnecting`, cierra `InviteModal` y muestra `notice`. |
+| `room:guest_left` | `{ status: RoomStatus, notice: string }` | Actualiza `status` (a `'waiting'` salvo `'finished'`), limpia `isOpponentReconnecting`, conserva el tablero (`FEN`), habilita botón «Enlace» al anfitrión y muestra `notice`. |
+| `room:opponent_reconnecting` | `{ notice: string }` | Activa `isOpponentReconnecting = true` (pausa movimientos locales) y muestra aviso de reconexión en tono de advertencia. |
+| `room:opponent_reconnected` | `{ notice: string }` | Limpia `isOpponentReconnecting = false` (reanuda movimientos) y muestra `notice`. |
+| `game:state` | `GameStatePayload` | Actualiza `fen`, `turn`, `status`, `inCheck`, `result`, limpia cualquier alerta de inactividad activa (`inactivityClosesAt = null`) y muestra `notice` si viene informado (jaque, jaque mate o tablas). |
+| `room:inactivity_warning` | `{ closesAt: number, remainingSeconds: number, notice: string }` | Inicia cuenta regresiva local segundo a segundo hacia `closesAt` y muestra banner de advertencia. |
+| `room:closed` | `{ reason: RoomCloseReason, notice: string }` | Marca cierre intencional, desconecta el socket, limpia estado local, redirige a `/` (`replaceState`) y muestra `notice` en `HomeScreen`. |
+
+---
+
+## 4. Estructuras de datos principales
+
+### `GameStatePayload`
+```ts
+export interface GameStatePayload {
+  fen: string;
+  turn: 'w' | 'b';
+  status: 'waiting' | 'playing' | 'finished';
+  inCheck: boolean;
+  result?: {
+    reason: 'checkmate' | 'stalemate' | 'draw' | 'threefold' | 'insufficient_material';
+    winner?: 'w' | 'b';
+  };
+  notice?: string;
+}
+```
+
+### Respuestas `ack`
+```ts
+// room:create
+{ ok: true; roomId: string; role: 'host'; color: 'w'; reconnectToken: string; state: GameStatePayload }
+| { ok: false; code: RoomErrorCode; message: string }
+
+// room:join
+{ ok: true; roomId: string; role: 'guest'; color: 'b'; reconnectToken: string; state: GameStatePayload; inactivityWarning: InactivityWarningPayload | null }
+| { ok: false; code: RoomErrorCode; message: string }
+
+// room:reconnect
+{ ok: true; roomId: string; role: 'host' | 'guest'; color: 'w' | 'b'; state: GameStatePayload; inactivityWarning: InactivityWarningPayload | null }
+| { ok: false; code: RoomErrorCode; message: string }
+
+// game:move / room:leave
+{ ok: true } | { ok: false; code: RoomErrorCode }
+```
+
+---
+
+## 5. Códigos de error, motivos de cierre y resultados
+
+### Códigos de error (`RoomErrorCode`)
+
+| Código | Cuándo se devuelve |
+| :--- | :--- |
+| `ROOM_NOT_FOUND` | `roomId` con formato inválido o sala inexistente/cerrada. |
+| `ROOM_FULL` | Ya existen 2 jugadores (o el invitado está en ventana de gracia de 20 s), o el anfitrión intenta hacer `room:join` a su propia sala. |
+| `INVALID_ROOM` | Reservado para validación de sala inválida. |
+| `INVALID_PAYLOAD` | Payload nulo, malformado, casilla fuera de `a1-h8` o promoción inválida en `game:move`. |
+| `INVALID_TOKEN` | Token de `room:reconnect` con formato inválido o que no coincide con `hostToken` ni `guestToken`. |
+| `SERVER_BUSY` | Se alcanzó `MAX_ACTIVE_ROOMS` en `room:create`. |
+| `NOT_IN_ROOM` | El socket intenta mover en una sala a la que no pertenece. |
+| `FORBIDDEN` | Un socket no-invitado intenta ejecutar `room:leave`. |
+| `WAITING_FOR_OPPONENT` | Se intenta mover mientras falta el invitado o alguno de los dos jugadores está reconectando. |
+| `NOT_YOUR_TURN` | El jugador intenta mover fuera de su turno. |
+| `GAME_FINISHED` | Se intenta mover en una partida con `status === 'finished'`. |
+| `ILLEGAL_MOVE` | Movimiento rechazado por `chess.js`. |
+
+### Motivos de cierre (`RoomCloseReason`)
+
+| Código | Origen |
+| :--- | :--- |
+| `HOST_DISCONNECTED` | El anfitrión cerró la pestaña (`beacon-exit`), desconectó explícitamente o agotó los 20 s de gracia. |
+| `ENDED_BY_HOST` | El anfitrión confirmó el botón **«Terminar juego»** (`game:end`). |
+| `INACTIVITY_TIMEOUT` | Expiraron los 30 + 2 minutos sin jugadas válidas. |
+| `SERVER_SHUTDOWN` | El servidor recibió `SIGTERM` / `SIGINT` y cerró ordenadamente. |
+
+### Resultados de partida (`GameResultReason`)
+- `checkmate` (incluye `winner: 'w' | 'b'`)
+- `stalemate`
+- `threefold`
+- `insufficient_material`
+- `draw`
+
+---
+
+## 6. Endpoints HTTP auxiliares (`server/src/index.ts`)
+
+| Método y ruta | Body / Respuesta | Propósito |
+| :--- | :--- | :--- |
+| `GET /health` | `200 OK` `{ "status": "ok", "activeRooms": number }` | Healthcheck para Cloud Run y monitoreo (`Cache-Control: no-cache, no-store, must-revalidate`). |
+| `POST /api/rooms/beacon-exit` | Body JSON o `text/plain` (máx. `1kb`): `{ "roomId": string, "token": string }` → `204 No Content` | Receptor de `navigator.sendBeacon()` al dispararse `pagehide` (`!event.persisted`). Destruye la sala al instante si `token` corresponde al anfitrión o libera el asiento al instante si corresponde al invitado. |

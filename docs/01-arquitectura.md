@@ -1,0 +1,171 @@
+# 01 — Arquitectura Técnica
+
+Este documento describe la arquitectura real implementada en el repositorio de **Logonauta**, su stack, el flujo de red en producción (Cloudflare Worker + Google Cloud Run), las políticas de caché HTTP y la configuración PWA.
+
+---
+
+## 1. Visión general
+
+Logonauta es una aplicación web full-stack en TypeScript de ajedrez en tiempo real **sin distracciones**:
+
+- **Estado volátil en RAM:** Toda la lógica de salas, tableros (`chess.js`), tokens efímeros de reconexión y temporizadores vive exclusivamente en memoria del proceso Node.js (`server/src/rooms/roomManager.ts`). No existe base de datos ni capa de autenticación.
+- **Monolito desplegable en un único puerto:** En producción, el servidor Express (`server/src/index.ts`) sirve tanto los archivos estáticos compilados del cliente (`/client/dist`) con fallback SPA como el servidor WebSocket de Socket.io y los endpoints HTTP auxiliares (`/health`, `/api/rooms/beacon-exit`) sobre el mismo puerto (`PORT`, por defecto `8080`).
+
+```mermaid
+flowchart LR
+    U["Navegador / PWA (Cliente React)"] -->|HTTPS / WSS| CF["Cloudflare Worker (Reverse Proxy)"]
+    CF -->|HTTPS / WSS| CR["Google Cloud Run (southamerica-west1, max-instances: 1)"]
+    subgraph CR_Container["Contenedor Node 22 Alpine (:8080)"]
+        EX["Express (Estáticos + SPA + /health + /api)"]
+        IO["Socket.io Server"]
+        RM["RoomManager (Map en RAM + chess.js + Timers)"]
+        LOG["Logger JSON (stdout -> Cloud Logging)"]
+    end
+    CR --> EX
+    CR --> IO
+    IO --> RM
+    EX --> RM
+    RM --> LOG
+```
+
+---
+
+## 2. Stack tecnológico actual
+
+### Frontend (`/client`)
+- **Framework:** React `^19.0.0` + React DOM `^19.0.0`
+- **Lenguaje y bundler:** TypeScript `^5.7.2` + Vite `^6.0.7` (`@vitejs/plugin-react ^4.3.4`)
+- **Estilos:** Tailwind CSS `^3.4.17` + PostCSS `^8.4.49` + Autoprefixer `^10.4.20`
+- **PWA:** `vite-plugin-pwa ^0.21.1` (Workbox en modo `generateSW`)
+- **Tiempo real y ajedrez:** `socket.io-client ^4.8.1`, `chess.js ^1.1.0`
+- **Ruteo:** History API nativa (`/`, `/sala/:roomId`) gestionada en `client/src/hooks/useChessRoom.ts` (sin router externo, para mantener la instancia del socket viva durante la transición de `/` a `/sala/:roomId`).
+
+### Backend (`/server`)
+- **Runtime:** Node.js 22 (ESM, `"type": "module"`)
+- **Lenguaje:** TypeScript `^5.7.2` (`module: "NodeNext"`, `strict: true`, `sourceMap: false`)
+- **HTTP y WebSockets:** Express `^4.21.2`, Socket.io `^4.8.1`
+- **Motor de reglas:** `chess.js ^1.1.0` (fuente única de verdad para validación de movimientos y detección de fin de partida)
+- **Desarrollo:** `tsx ^4.19.2` (solo `devDependencies`, excluido de la imagen final)
+
+---
+
+## 3. Estructura del repositorio
+
+```text
+Logonauta/
+├── Dockerfile                        # Multi-stage (client-builder -> server-builder -> production)
+├── .dockerignore
+├── .gitignore
+├── README.md
+├── AGENTS.md                         # Reglas permanentes para agentes/sesiones futuras
+├── docs/                             # Especificaciones técnicas y funcionales (fuente de verdad)
+├── client/
+│   ├── index.html
+│   ├── vite.config.ts                # React + VitePWA + proxy dev (/socket.io, /health, /api)
+│   ├── tailwind.config.ts
+│   ├── public/                       # favicon.svg, icon-192.png, icon-512.png
+│   └── src/
+│       ├── main.tsx
+│       ├── App.tsx
+│       ├── types/socket.ts           # Espejo exacto de server/src/types/socket.ts
+│       ├── services/socket.ts        # Cliente Socket.io con reconexión controlada
+│       ├── hooks/useChessRoom.ts     # Estado de sala, reconexión, pagehide beacon y SW update
+│       └── components/               # HomeScreen, GameScreen, ChessBoard, ChessPieceSvg,
+│                                     # InviteModal, PromotionModal, SystemNotice
+└── server/
+    ├── package.json
+    ├── tsconfig.json
+    └── src/
+        ├── index.ts                  # Express, Cache-Control, Socket.io, /health, beacon-exit, SIGTERM
+        ├── config.ts                 # Variables de entorno y defaults
+        ├── types/socket.ts           # Contratos tipados de Socket.io
+        ├── utils/logger.ts           # Logger JSON en una línea por stdout (Cloud Logging)
+        ├── rooms/roomManager.ts      # Estado en RAM, reglas, timers 30+2 min y gracia de 20 s
+        └── socket/registerHandlers.ts # Validación defensiva y wiring de eventos Socket.io
+```
+
+---
+
+## 4. Despliegue en Google Cloud Run (`southamerica-west1`)
+
+### Construcción de contenedor (`Dockerfile`)
+Build multi-stage en 3 etapas sobre `node:22-alpine`:
+1. **`client-builder`:** Instala dependencias con `npm ci` y genera `/app/client/dist` (bundles con hash, `index.html`, `sw.js`, `manifest.webmanifest`).
+2. **`server-builder`:** Instala dependencias con `npm ci`, compila TypeScript (`dist/` sin `.map`) y ejecuta `npm prune --omit=dev`.
+3. **`production`:** Copia únicamente `server/package.json`, `server/node_modules` (producción), `server/dist` y `client/dist`. Corre bajo usuario no privilegiado `USER node` escuchando en `0.0.0.0:8080`.
+
+### Parámetros de despliegue requeridos
+```bash
+gcloud run deploy logonauta \
+  --source . \
+  --region southamerica-west1 \
+  --allow-unauthenticated \
+  --port 8080 \
+  --max-instances 1 \
+  --timeout 3600
+```
+
+- **Región:** `southamerica-west1` (Santiago, baja latencia para Cono Sur).
+- **`--max-instances 1`:** Obligatorio mientras el estado viva en RAM para garantizar que anfitrión e invitado caigan siempre en la misma instancia.
+- **`--timeout 3600`:** Máximo permitido por Cloud Run (60 minutos por conexión WebSocket). Si una partida supera los 60 minutos, Cloud Run cierra la conexión WebSocket y el cliente recupera la sesión de forma transparente mediante la ventana de gracia de 20 s (`room:reconnect`).
+- **Red y proxy:** El servidor escucha explícitamente en `0.0.0.0` (`config.host`), desactiva `x-powered-by` y activa `app.set('trust proxy', 1)` para operar detrás de Google Front End y Cloudflare.
+- **Apagado limpio (`SIGTERM` / `SIGINT`):** `shutdown()` es idempotente (`isShuttingDown`), emite `room:closed` (`SERVER_SHUTDOWN`) a las salas activas, destruye temporizadores y mapas en RAM, espera 100 ms para vaciar frames WebSocket, ejecuta `io.disconnectSockets(true)`, `io.close()` y `httpServer.closeIdleConnections()`, con salida forzada de respaldo a los 5 s.
+
+---
+
+## 5. Cloudflare Worker (Reverse Proxy)
+
+En producción, un **Cloudflare Worker** actúa como reverse proxy delante de la URL de Cloud Run (`southamerica-west1`) para exponer el dominio público de Logonauta:
+
+- **Enrutamiento transparente:** Reenvía tanto tráfico HTTP (`GET /`, `/sala/:roomId`, `/assets/*`, `/health`, `POST /api/rooms/beacon-exit`) como upgrades WebSocket (`/socket.io/*`) al origen en Cloud Run.
+- **Requisitos obligatorios del proxy:**
+  - Preservar cabeceras de upgrade WebSocket (`Upgrade`, `Connection`, `Sec-WebSocket-*`).
+  - No almacenar en caché de borde rutas dinámicas (`/socket.io/*`, `/health`, `/api/*`) ni los archivos de control de versión de la PWA (`index.html`, `sw.js`, `registerSW.js`, `manifest.webmanifest`), respetando las cabeceras `Cache-Control` emitidas por Express.
+  - Permitir el passthrough de `POST /api/rooms/beacon-exit` con `Content-Type: application/json` o `text/plain`.
+
+---
+
+## 6. Políticas de `Cache-Control`
+
+Configuradas en `server/src/index.ts` mediante `setHeaders` de `express.static` y en las rutas dinámicas:
+
+| Recurso / Ruta | Cabecera `Cache-Control` | Motivo |
+| :--- | :--- | :--- |
+| `index.html` y fallback SPA (`GET *`) | `no-cache, no-store, must-revalidate` | Asegura carga inmediata del nuevo bundle tras cada despliegue. |
+| `sw.js`, `registerSW.js`, `manifest.webmanifest` | `no-cache, no-store, must-revalidate` | Evita que el navegador quede atrapado en un Service Worker viejo. |
+| `/health` | `no-cache, no-store, must-revalidate` | Lectura siempre en vivo del estado y número de salas activas. |
+| `/assets/*` (JS y CSS con hash de Vite) | `public, max-age=31536000, immutable` | Activos inmutables con content-hash; caché agresivo seguro. |
+| Otros estáticos (`favicon.svg`, `icon-192.png`, `icon-512.png`) | `public, max-age=86400` | Caché moderado de 24 h para iconos. |
+
+---
+
+## 7. Configuración PWA y Service Worker
+
+Definida en `client/vite.config.ts` con `vite-plugin-pwa`:
+
+- **Modo de registro:** `registerType: 'autoUpdate'` (Workbox genera `self.skipWaiting()`, `clientsClaim()` y `cleanupOutdatedCaches()`).
+- **Manifiesto:** `name: "Logonauta"`, `short_name: "Logonauta"`, `description: "Ajedrez sin distracciones"`, `display: "standalone"`, `start_url: "/"`, `theme_color: "#09090b"`, `background_color: "#09090b"`, iconos PNG de `192x192` y `512x512` (`any maskable`).
+- **Exclusión de rutas dinámicas:** `workbox.navigateFallbackDenylist: [/^\/socket\.io/, /^\/health/, /^\/api\//]`. No existe `runtimeCaching` sobre tráfico WebSocket ni API.
+- **Actualización segura sin cortar partidas:** En `client/src/hooks/useChessRoom.ts`, al volver la pestaña a primer plano (`visibilitychange` → `visible`) y **solo cuando no hay una partida activa** (`!activeRoomRef.current`), el cliente invoca `navigator.serviceWorker.getRegistration().then(r => r?.update())`. Durante una partida activa nunca se fuerza recarga.
+
+---
+
+## 8. Variables de entorno y observabilidad
+
+### Variables de entorno del servidor (`server/src/config.ts`)
+
+| Variable | Valor por defecto | Descripción |
+| :--- | :--- | :--- |
+| `PORT` | `8080` | Puerto de escucha HTTP/WS en `0.0.0.0`. |
+| `NODE_ENV` | `development` | En `production` desactiva CORS de desarrollo. |
+| `CLIENT_ORIGIN` | `http://localhost:5173` | Origen permitido en modo desarrollo. |
+| `INACTIVITY_WARNING_MS` | `1800000` (30 min) | Tiempo sin movimientos antes del aviso de cierre. |
+| `INACTIVITY_CLOSE_GRACE_MS` | `120000` (2 min) | Margen tras el aviso antes de destruir la sala. |
+| `RECONNECT_GRACE_MS` | `20000` (20 s) | Ventana de gracia en RAM para cortes de transporte. |
+| `MAX_ACTIVE_ROOMS` | `500` | Límite máximo de salas simultáneas en memoria. |
+| `CLIENT_DIST_PATH` | `../../client/dist` | Ruta al build estático del cliente (`/app/client/dist` en Docker). |
+
+### Logs estructurados (`server/src/utils/logger.ts`)
+- Salida por `process.stdout` en **una sola línea JSON** por evento, compatible con Google Cloud Logging.
+- Campos reservados protegidos contra sobrescritura: `severity` (`INFO` | `WARNING` | `ERROR`), `timestamp` (ISO-8601), `event`, `message` y `memoryUsage` (`rssMb`, `heapUsedMb`, `heapTotalMb`, `externalMb`).
+- `uncaughtException`, `unhandledRejection` y el middleware de error de Express se canalizan a `logger.error()`.

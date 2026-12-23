@@ -7,7 +7,7 @@ import express, {
   type Response,
 } from 'express';
 import { Server } from 'socket.io';
-import { GeminiChessAgent } from './ai/geminiAgent.js';
+import { GeminiGameAnalyzer } from './ai/geminiAnalyzer.js';
 import { config } from './config.js';
 import { RoomManager } from './rooms/roomManager.js';
 import {
@@ -59,7 +59,7 @@ const io = new Server<ClientToServerEvents, ServerToClientEvents>(httpServer, {
   pingTimeout: 20000,
 });
 
-const aiAgent = new GeminiChessAgent({
+const analyzer = new GeminiGameAnalyzer({
   apiKey: config.geminiApiKey,
   model: config.geminiModel,
   timeoutMs: config.geminiTimeoutMs,
@@ -71,8 +71,8 @@ const roomManager = new RoomManager({
   inactivityCloseGraceMs: config.inactivityCloseGraceMs,
   reconnectGraceMs: config.reconnectGraceMs,
   maxActiveRooms: config.maxActiveRooms,
-  maxActiveAiRooms: config.maxActiveAiRooms,
-  aiAgent,
+  maxConcurrentAnalyses: config.maxConcurrentAnalyses,
+  analyzer,
   callbacks: {
     onInactivityWarning: (roomId, payload) => {
       io.to(roomId).emit('room:inactivity_warning', payload);
@@ -85,12 +85,6 @@ const roomManager = new RoomManager({
       if (hostSocketId) {
         io.to(hostSocketId).emit('room:guest_left', payload);
       }
-    },
-    onGameState: (roomId, payload) => {
-      io.to(roomId).emit('game:state', payload);
-    },
-    onAiThinking: (roomId, thinking) => {
-      io.to(roomId).emit('room:ai_thinking', { thinking });
     },
   },
 });
@@ -129,9 +123,16 @@ if (fs.existsSync(config.clientDistPath)) {
           .replace(/\\/g, '/');
         const fileName = path.basename(filePath);
 
+        if (fileName.endsWith('.wasm')) {
+          res.setHeader('Content-Type', 'application/wasm');
+        }
+
         if (NO_CACHE_FILES.has(fileName)) {
           res.setHeader('Cache-Control', NO_CACHE_HEADER);
-        } else if (relativePath.startsWith('assets/')) {
+        } else if (
+          relativePath.startsWith('assets/') ||
+          relativePath.startsWith('stockfish/')
+        ) {
           res.setHeader('Cache-Control', IMMUTABLE_CACHE_HEADER);
         } else {
           res.setHeader('Cache-Control', STATIC_ASSET_CACHE_HEADER);
@@ -174,8 +175,8 @@ httpServer.listen(config.port, config.host, () => {
     inactivityCloseGraceMs: config.inactivityCloseGraceMs,
     reconnectGraceMs: config.reconnectGraceMs,
     maxActiveRooms: config.maxActiveRooms,
-    maxActiveAiRooms: config.maxActiveAiRooms,
-    aiEnabled: aiAgent.isConfigured(),
+    maxConcurrentAnalyses: config.maxConcurrentAnalyses,
+    geminiAnalyzerEnabled: analyzer.isConfigured(),
     geminiModel: config.geminiModel,
     geminiTimeoutMs: config.geminiTimeoutMs,
     servingStaticClient: fs.existsSync(config.clientDistPath),

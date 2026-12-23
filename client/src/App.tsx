@@ -13,10 +13,17 @@ export function App() {
     systemNotice,
     inactivitySecondsLeft,
     showInviteModal,
+    showAnalysisModal,
+    analysisProgress,
+    analysisResult,
+    analysisUsedFallback,
+    analysisError,
     openInviteModal,
     closeInviteModal,
     createRoom,
     inviteAi,
+    analyzeGame,
+    closeAnalysisModal,
     makeMove,
     endGame,
     leaveGame,
@@ -45,9 +52,16 @@ export function App() {
       isAiThinking={isAiThinking}
       isInvitingAi={isInvitingAi}
       showInviteModal={showInviteModal}
+      showAnalysisModal={showAnalysisModal}
+      analysisProgress={analysisProgress}
+      analysisResult={analysisResult}
+      analysisUsedFallback={analysisUsedFallback}
+      analysisError={analysisError}
       onOpenInviteModal={openInviteModal}
       onCloseInviteModal={closeInviteModal}
       onInviteAi={inviteAi}
+      onAnalyzeGame={analyzeGame}
+      onCloseAnalysisModal={closeAnalysisModal}
       onMove={makeMove}
       onEndGame={endGame}
       onLeaveGame={leaveGame}

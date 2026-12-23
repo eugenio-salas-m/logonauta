@@ -19,8 +19,10 @@ Contratos tipados definidos de forma simétrica en `server/src/types/socket.ts` 
 | `room:join` | `{ roomId: string }` | `RoomJoinResponse` | Valida formato (`/^[A-Za-z0-9_-]{6,32}$/`) y existencia (`ROOM_NOT_FOUND`). Rechaza al propio anfitrión o terceros (`ROOM_FULL`, incluso durante la gracia de 20 s del invitado). Re-join del mismo `guestSocketId` es idempotente. Si venía de otra sala, notifica al oponente previo. Asigna `guest` (`b`), genera `guestToken`, notifica `room:guest_joined` al anfitrión y devuelve estado + `inactivityWarning` si está activa. |
 | `room:reconnect` | `{ roomId: string, token: string }` | `RoomReconnectResponse` | Valida `roomId` y formato de `token` (`/^[A-Za-z0-9_-]{16,64}$/`). Compara en tiempo constante con `hostToken` o `guestToken`. Cancela el timer de gracia (`hostDisconnectTimer` o `guestDisconnectTimer`), desconecta el socket previo si seguía abierto, reincorpora el nuevo socket a la sala, notifica `room:opponent_reconnected` al oponente y devuelve estado + `inactivityWarning`. |
 | `room:leave` | `{ roomId: string }` | `RoomLeaveResponse` *(opcional)* | Exclusivo para el invitado (`FORBIDDEN` si no es `guestSocketId`). Libera inmediatamente el asiento (`guestSocketId = null`, `guestToken = null`), pasa `status` a `'waiting'` (si no estaba `'finished'`), ejecuta `socket.leave(roomId)` y emite `room:guest_left` al anfitrión manteniendo el `FEN`. |
-| `room:invite_ai` | `{ roomId: string, difficulty: 'easy' \| 'medium' \| 'hard' }` | `RoomInviteAiResponse` | Exclusivo para el anfitrión (`FORBIDDEN` si no es `hostSocketId`). Valida payload (`INVALID_PAYLOAD`), sala en estado `'waiting'` sin invitado ni gracia de invitado (`ROOM_NOT_WAITING`), disponibilidad de `GEMINI_API_KEY` y cupo `MAX_ACTIVE_AI_ROOMS` (`AI_UNAVAILABLE`). Asigna `opponentType = 'ai'` y `aiDifficulty`, pasa `status` a `'playing'`, registra `AI_INVITED` y dispara turno de IA si `turn === 'b'`. |
-| `game:move` | `{ roomId: string, from: string, to: string, promotion?: 'q' \| 'r' \| 'b' \| 'n' }` | `GameMoveResponse` | Validación defensiva previa en `registerHandlers.ts`: objeto no nulo, `from`/`to` en `/^[a-h][1-8]$/`, `promotion` opcional válida (`INVALID_PAYLOAD` si falla). Verifica pertenencia, partida activa, oponente disponible (humano conectado o IA), turno y legalidad en `chess.js`. Si es válida, reinicia timers 30+2 min, evalúa fin de partida, emite `game:state` a la sala y dispara el turno IA si `opponentType === 'ai'` y `status === 'playing'`. |
+| `room:invite_ai` | `{ roomId: string, difficulty: 'easy' \| 'medium' \| 'hard' }` | `RoomInviteAiResponse` | Exclusivo para el anfitrión (`FORBIDDEN` si no es `hostSocketId`). Valida payload (`INVALID_PAYLOAD`) y sala en estado `'waiting'` sin invitado ni gracia de invitado (`ROOM_NOT_WAITING`). Asigna `opponentType = 'ai'` y `aiDifficulty`, pasa `status` a `'playing'`, registra `AI_INVITED` y devuelve el estado actualizado para que el cliente ejecute Stockfish WASM en su Web Worker. |
+| `game:move` | `{ roomId: string, from: string, to: string, promotion?: 'q' \| 'r' \| 'b' \| 'n' }` | `GameMoveResponse` | Validación defensiva previa en `registerHandlers.ts`: objeto no nulo, `from`/`to` en `/^[a-h][1-8]$/`, `promotion` opcional válida (`INVALID_PAYLOAD` si falla). Verifica pertenencia, partida activa, oponente disponible (humano conectado o IA), turno del color del socket y legalidad en `chess.js`. Registra la jugada en `room.moves`, incrementa `moveSeq`, reinicia timers 30+2 min, evalúa fin de partida y emite `game:state` (con `lastMove` y, si terminó, `moves`). |
+| `game:ai_move` | `{ roomId: string, from: string, to: string, promotion?: 'q' \| 'r' \| 'b' \| 'n' }` | `GameMoveResponse` | Exclusivo para `hostSocketId` cuando `opponentType === 'ai'`, `status === 'playing'` y `turn === 'b'` (jugada calculada localmente por Stockfish WASM en el navegador del anfitrión). Valida payload y legalidad en `chess.js`, registra en `room.moves`, incrementa `moveSeq`, reinicia timers 30+2 min y emite `game:state` (con `lastMove` para disparar la animación de ~1 s). |
+| `game:analyze` | `{ roomId: string, criticalMoments: CriticalMomentInput[] }` | `GameAnalyzeResponse` | Disponible para cualquier participante de la sala (`host` o `guest`) únicamente cuando `status === 'finished'` (`GAME_NOT_FINISHED` si no terminó). Valida payload defensivamente (máx. 6 momentos críticos con `pieceName`, `from`, `to`, `bestPieceName`, `bestFrom`, `bestTo`), reutiliza caché en RAM por color si ya se calculó, controla `MAX_CONCURRENT_ANALYSES` y concurrencia por sala (`ANALYSIS_IN_PROGRESS`), invoca `geminiAnalyzer.ts` con `AbortController` y devuelve `{ ok: true, analysis: { summary, weaknesses, keyMistakes }, usedFallback }` en español cotidiano. |
 | `game:end` | `{ roomId: string }` | *(sin ack)* | Exclusivo para el anfitrión (`room.hostSocketId === socket.id`); ignorado si lo envía un invitado. Destruye la sala (`ENDED_BY_HOST`), limpia los 4 timers, emite `room:closed` a ambos participantes y expulsa los sockets de la sala (`socketsLeave`). |
 | `disconnect` | *(nativo de Socket.io: `reason`)* | — | Si `reason === 'client namespace disconnect'`: salida inmediata (destruye sala si anfitrión; libera puesto si invitado). En cualquier otro corte de transporte (`transport close`, `ping timeout`, etc.): inicia ventana de gracia de 20 s y emite `room:opponent_reconnecting` al oponente. |
 
@@ -34,8 +36,7 @@ Contratos tipados definidos de forma simétrica en `server/src/types/socket.ts` 
 | `room:guest_left` | `{ status: RoomStatus, notice: string }` | Actualiza `status` (a `'waiting'` salvo `'finished'`), limpia `isOpponentReconnecting`, conserva el tablero (`FEN`), habilita botón «Enlace» al anfitrión y muestra `notice`. |
 | `room:opponent_reconnecting` | `{ notice: string }` | Activa `isOpponentReconnecting = true` (pausa movimientos locales) y muestra aviso de reconexión en tono de advertencia. |
 | `room:opponent_reconnected` | `{ notice: string }` | Limpia `isOpponentReconnecting = false` (reanuda movimientos) y muestra `notice`. |
-| `room:ai_thinking` | `{ thinking: boolean }` | Actualiza indicador `isAiThinking` en `GameScreen` (*«IA pensando...»*) mientras Gemini calcula su jugada. |
-| `game:state` | `GameStatePayload` | Actualiza `fen`, `turn`, `status`, `inCheck`, `opponentType`, `aiDifficulty`, `result`, limpia `isAiThinking` y cualquier alerta de inactividad activa (`inactivityClosesAt = null`) y muestra `notice` si viene informado (jaque, jaque mate o tablas). |
+| `game:state` | `GameStatePayload` | Actualiza `fen`, `turn`, `status`, `inCheck`, `opponentType`, `aiDifficulty`, `moveSeq`, `lastMove`, `moves` (solo al terminar), `result`, limpia cualquier alerta de inactividad activa (`inactivityClosesAt = null`) y dispara animación de ~1 s si `lastMove.color !== playerColor`. |
 | `room:inactivity_warning` | `{ closesAt: number, remainingSeconds: number, notice: string }` | Inicia cuenta regresiva local segundo a segundo hacia `closesAt` y muestra banner de advertencia. |
 | `room:closed` | `{ reason: RoomCloseReason, notice: string }` | Marca cierre intencional, desconecta el socket, limpia estado local, redirige a `/` (`replaceState`) y muestra `notice` en `HomeScreen`. |
 
@@ -43,10 +44,69 @@ Contratos tipados definidos de forma simétrica en `server/src/types/socket.ts` 
 
 ## 4. Estructuras de datos principales
 
-### `GameStatePayload`
+### `GameStatePayload` y tipos de análisis
 ```ts
 export type AiDifficulty = 'easy' | 'medium' | 'hard';
 export type OpponentType = 'human' | 'ai';
+export type MistakeSeverity = 'inaccuracy' | 'mistake' | 'blunder';
+
+export interface LastMoveInfo {
+  from: string;
+  to: string;
+  color: 'w' | 'b';
+  piece: 'p' | 'n' | 'b' | 'r' | 'q' | 'k';
+  promotion?: 'q' | 'r' | 'b' | 'n';
+  castleRook?: { from: string; to: string };
+}
+
+export interface RecordedMove {
+  ply: number;
+  moveNumber: number;
+  color: 'w' | 'b';
+  san: string;
+  uci: string;
+  fenBefore: string;
+  fenAfter: string;
+}
+
+export interface CriticalMomentInput {
+  moveNumber: number;
+  ply: number;
+  color: 'w' | 'b';
+  playedMove: string;
+  pieceName: string;
+  from: string;
+  to: string;
+  bestMove: string;
+  bestPieceName: string;
+  bestFrom: string;
+  bestTo: string;
+  cpLoss: number;
+  severity: MistakeSeverity;
+  evalBefore: string;
+  evalAfter: string;
+}
+
+export interface GameAnalysisMistake {
+  moveNumber: number;
+  playedMove: string;
+  pieceName: string;
+  from: string;
+  to: string;
+  bestMove: string;
+  bestPieceName: string;
+  bestFrom: string;
+  bestTo: string;
+  severity: MistakeSeverity;
+  risk: string;
+  betterOption: string;
+}
+
+export interface GameAnalysisResult {
+  summary: string;
+  weaknesses: string[];
+  keyMistakes: GameAnalysisMistake[];
+}
 
 export interface GameStatePayload {
   fen: string;
@@ -55,6 +115,9 @@ export interface GameStatePayload {
   inCheck: boolean;
   opponentType: OpponentType;
   aiDifficulty?: AiDifficulty;
+  moveSeq: number;
+  lastMove?: LastMoveInfo;
+  moves?: RecordedMove[];
   result?: {
     reason: 'checkmate' | 'stalemate' | 'draw' | 'threefold' | 'insufficient_material';
     winner?: 'w' | 'b';
@@ -81,8 +144,12 @@ export interface GameStatePayload {
 { ok: true; state: GameStatePayload }
 | { ok: false; code: RoomErrorCode; message: string }
 
-// game:move / room:leave
+// game:move / game:ai_move / room:leave
 { ok: true } | { ok: false; code: RoomErrorCode }
+
+// game:analyze
+{ ok: true; analysis: GameAnalysisResult; usedFallback: boolean }
+| { ok: false; code: RoomErrorCode; message: string }
 ```
 
 ---
@@ -105,8 +172,10 @@ export interface GameStatePayload {
 | `NOT_YOUR_TURN` | El jugador intenta mover fuera de su turno. |
 | `GAME_FINISHED` | Se intenta mover en una partida con `status === 'finished'`. |
 | `ILLEGAL_MOVE` | Movimiento rechazado por `chess.js`. |
-| `AI_UNAVAILABLE` | `GEMINI_API_KEY` no configurada en servidor o se alcanzó `MAX_ACTIVE_AI_ROOMS`. |
+| `AI_UNAVAILABLE` | En `game:analyze`, cuando se alcanzó `MAX_CONCURRENT_ANALYSES` o no es posible ejecutar análisis. |
 | `ROOM_NOT_WAITING` | Se intenta invitar IA en una sala que ya tiene oponente o finalizó. |
+| `GAME_NOT_FINISHED` | Se invoca `game:analyze` antes de que la partida esté en `status === 'finished'`. |
+| `ANALYSIS_IN_PROGRESS` | Ya existe una solicitud de análisis en vuelo para esa sala. |
 
 ### Motivos de cierre (`RoomCloseReason`)
 

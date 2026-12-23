@@ -1,9 +1,11 @@
 export type PieceColor = 'w' | 'b';
+export type PieceType = 'p' | 'n' | 'b' | 'r' | 'q' | 'k';
 export type PlayerRole = 'host' | 'guest';
 export type RoomStatus = 'waiting' | 'playing' | 'finished';
 export type PromotionPiece = 'q' | 'r' | 'b' | 'n';
 export type AiDifficulty = 'easy' | 'medium' | 'hard';
 export type OpponentType = 'human' | 'ai';
+export type MistakeSeverity = 'inaccuracy' | 'mistake' | 'blunder';
 
 export type RoomErrorCode =
   | 'ROOM_NOT_FOUND'
@@ -17,6 +19,8 @@ export type RoomErrorCode =
   | 'WAITING_FOR_OPPONENT'
   | 'NOT_YOUR_TURN'
   | 'GAME_FINISHED'
+  | 'GAME_NOT_FINISHED'
+  | 'ANALYSIS_IN_PROGRESS'
   | 'ILLEGAL_MOVE'
   | 'AI_UNAVAILABLE'
   | 'ROOM_NOT_WAITING';
@@ -39,6 +43,67 @@ export interface GameResult {
   winner?: PieceColor;
 }
 
+export interface LastMoveInfo {
+  from: string;
+  to: string;
+  color: PieceColor;
+  piece: PieceType;
+  promotion?: PromotionPiece;
+  castleRook?: {
+    from: string;
+    to: string;
+  };
+}
+
+export interface RecordedMove {
+  ply: number;
+  moveNumber: number;
+  color: PieceColor;
+  san: string;
+  uci: string;
+  fenBefore: string;
+  fenAfter: string;
+}
+
+export interface CriticalMomentInput {
+  moveNumber: number;
+  ply: number;
+  color: PieceColor;
+  playedMove: string;
+  pieceName: string;
+  from: string;
+  to: string;
+  bestMove: string;
+  bestPieceName: string;
+  bestFrom: string;
+  bestTo: string;
+  cpLoss: number;
+  severity: MistakeSeverity;
+  evalBefore: string;
+  evalAfter: string;
+}
+
+export interface GameAnalysisMistake {
+  moveNumber: number;
+  playedMove: string;
+  pieceName: string;
+  from: string;
+  to: string;
+  bestMove: string;
+  bestPieceName: string;
+  bestFrom: string;
+  bestTo: string;
+  severity: MistakeSeverity;
+  risk: string;
+  betterOption: string;
+}
+
+export interface GameAnalysisResult {
+  summary: string;
+  weaknesses: string[];
+  keyMistakes: GameAnalysisMistake[];
+}
+
 export interface InactivityWarningPayload {
   closesAt: number;
   remainingSeconds: number;
@@ -52,6 +117,9 @@ export interface GameStatePayload {
   inCheck: boolean;
   opponentType: OpponentType;
   aiDifficulty?: AiDifficulty;
+  moveSeq: number;
+  lastMove?: LastMoveInfo;
+  moves?: RecordedMove[];
   result?: GameResult;
   notice?: string;
 }
@@ -124,7 +192,26 @@ export type GameMoveResponse =
   | { ok: true }
   | { ok: false; code: RoomErrorCode };
 
-export type RoomLeaveResponse = { ok: true } | { ok: false; code: RoomErrorCode };
+export type RoomLeaveResponse =
+  | { ok: true }
+  | { ok: false; code: RoomErrorCode };
+
+export interface GameAnalyzePayload {
+  roomId: string;
+  criticalMoments: CriticalMomentInput[];
+}
+
+export type GameAnalyzeResponse =
+  | {
+      ok: true;
+      analysis: GameAnalysisResult;
+      usedFallback: boolean;
+    }
+  | {
+      ok: false;
+      code: RoomErrorCode;
+      message: string;
+    };
 
 export interface RoomPresencePayload {
   status: RoomStatus;
@@ -158,6 +245,14 @@ export interface ClientToServerEvents {
     payload: GameMovePayload,
     ack: (response: GameMoveResponse) => void
   ) => void;
+  'game:ai_move': (
+    payload: GameMovePayload,
+    ack: (response: GameMoveResponse) => void
+  ) => void;
+  'game:analyze': (
+    payload: GameAnalyzePayload,
+    ack: (response: GameAnalyzeResponse) => void
+  ) => void;
   'game:end': (payload: { roomId: string }) => void;
 }
 
@@ -166,7 +261,6 @@ export interface ServerToClientEvents {
   'room:guest_left': (payload: RoomPresencePayload) => void;
   'room:opponent_reconnecting': (payload: { notice: string }) => void;
   'room:opponent_reconnected': (payload: { notice: string }) => void;
-  'room:ai_thinking': (payload: { thinking: boolean }) => void;
   'game:state': (payload: GameStatePayload) => void;
   'room:inactivity_warning': (payload: InactivityWarningPayload) => void;
   'room:closed': (payload: RoomClosedPayload) => void;

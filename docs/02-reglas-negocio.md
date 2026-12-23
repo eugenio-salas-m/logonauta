@@ -8,8 +8,8 @@ Este documento especifica el comportamiento funcional exacto implementado en `se
 
 1. **Sin persistencia ni cuentas:** No hay base de datos, registro, login ni almacenamiento de partidas pasadas. Todo existe únicamente en RAM mientras dura la sala.
 2. **Sin ayudas visuales ni ruido:**
-   - No existe historial de jugadas ni reloj de ajedrez.
-   - **Cero sugerencias de jugadas:** `ChessBoard.tsx` nunca muestra puntos de casillas legales, flechas ni historial del último movimiento. Solo marca con un borde sutil la casilla de la pieza propia actualmente seleccionada.
+   - No existe historial de jugadas visible durante la partida ni reloj de ajedrez. *(El servidor registra un arreglo efímero `moves` en RAM únicamente para alimentar «Analizar partida» cuando `status === 'finished'`, y lo destruye al cerrarse la sala.)*
+   - **Cero sugerencias de jugadas:** `ChessBoard.tsx` nunca muestra puntos de casillas legales, flechas ni resaltado persistente del último movimiento. Solo marca con un borde sutil la casilla de la pieza propia actualmente seleccionada y reproduce una animación transitoria de ~1 s en jugadas del oponente que limpia todo resaltado al terminar.
    - **Sin chat:** La única comunicación escrita visible en pantalla son los avisos del sistema (`SystemNotice.tsx`).
 3. **Entrada mínima e identidad visual:** La pantalla inicial (`/`) conserva un diseño estrictamente minimalista mostrando únicamente el botón principal con el ícono de Caballo blanco (`ChessPieceSvg` `type="n"`, texto oculto `sr-only` y `aria-label="Jugar"`) y, si corresponde, el aviso del sistema (`SystemNotice`) tras una redirección o cierre previo. En `GameScreen.tsx`, `AppLogo` se muestra de forma discreta (`24×24`) junto al indicador de rol en el encabezado.
 4. **Enlaces a salas cerradas o inválidas:** Si un usuario abre `/sala/:roomId` de una partida inexistente, ya cerrada o llena, el cliente limpia la URL con `window.history.replaceState({}, '', '/')`, regresa a `/` y muestra el aviso del sistema correspondiente.
@@ -24,12 +24,13 @@ Cada sala vive en `RoomManager` dentro de `rooms: Map<string, Room>` con índice
 - **`hostSocketId` / `guestSocketId`:** IDs de socket actuales (o `null` si el puesto está libre o en ventana de gracia).
 - **`hostToken` / `guestToken`:** Tokens efímeros de 16 bytes `base64url` (`/^[A-Za-z0-9_-]{16,64}$/`), verificados con `crypto.timingSafeEqual` para autorizar reconexión (`room:reconnect`) y cierre por beacon (`POST /api/rooms/beacon-exit`).
 - **`chess`:** Instancia de `Chess` (`chess.js`) como única fuente de verdad del tablero.
-- **`opponentType` / `aiDifficulty`:** `'human'` (por defecto) o `'ai'` con dificultad `'easy' | 'medium' | 'hard'`.
-- **`aiThinking` / `aiAbortController`:** Estado de turno IA en vuelo y su `AbortController` para cancelación inmediata al destruir la sala o apagar el servidor.
+- **`moves` y `moveSeq`:** Arreglo efímero de jugadas registradas en RAM (`ply`, `color`, `san`, `uci`, `fenBefore`, `fenAfter`) y contador monotónico `moveSeq` + `lastMove` (con `castleRook` para animación). `moves` solo se expone al cliente cuando `status === 'finished'` y se borra al destruirse la sala.
+- **`opponentType` / `aiDifficulty`:** `'human'` (por defecto) o `'ai'` con dificultad `'easy' | 'medium' | 'hard'` (ejecutado localmente en el cliente con Stockfish WASM).
+- **`analysisAbortController` / `cachedAnalysis`:** Controlador `AbortController` para cancelar llamadas de `game:analyze` a Gemini al destruir la sala o apagar el servidor, y caché efímero en RAM por color para evitar doble consumo si el jugador reabre el modal.
 - **`status`:** `'waiting' | 'playing' | 'finished'`.
 - **`result`:** Presente solo cuando `status === 'finished'` (`checkmate`, `stalemate`, `threefold`, `insufficient_material`, `draw`).
 - **Temporizadores por sala (4 referencias):** `warningTimer`, `closeTimer`, `hostDisconnectTimer`, `guestDisconnectTimer`.
-- **Límites de capacidad global:** Si `rooms.size >= MAX_ACTIVE_ROOMS` (por defecto `500`) y el socket no reemplaza una sala propia, `createRoom()` rechaza con `SERVER_BUSY` y registra `WARNING` (`MAX_ROOMS_REACHED`). Para salas con IA rige además `MAX_ACTIVE_AI_ROOMS` (por defecto `50`), devolviendo `AI_UNAVAILABLE` al alcanzarse.
+- **Límites de capacidad global:** Si `rooms.size >= MAX_ACTIVE_ROOMS` (por defecto `500`) y el socket no reemplaza una sala propia, `createRoom()` rechaza con `SERVER_BUSY` y registra `WARNING` (`MAX_ROOMS_REACHED`). Para análisis post-partida con Gemini rige `MAX_CONCURRENT_ANALYSES` (por defecto `10`).
 
 ---
 
@@ -64,19 +65,26 @@ Cada sala vive en `RoomManager` dentro de `rooms: Map<string, Room>` con índice
    - Si el desplazamiento es menor al umbral (`6 px`), el gesto se resuelve como **toque-a-toque** (seleccionar pieza propia → tocar casilla destino).
    - Al superar el umbral, entra en modo arrastre mostrando una **pieza fantasma flotante** (`position: fixed`, `pointer-events: none`) desplazada ligeramente por encima del dedo cuando `pointerType === 'touch'` para no ocultar la casilla destino (centrada bajo el puntero con mouse).
    - La casilla destino se calcula geométricamente con `getBoundingClientRect()` respetando la orientación del tablero (`w`/`b`). Nunca se muestran sugerencias ni resaltados de jugadas legales.
-3. **Coronación de peón:** El cliente abre `PromotionModal` (`q`, `r`, `b`, `n`) únicamente cuando detecta un intento geométrico de peón avanzando a su fila de coronación (`7→8` blancas, `2→1` negras con `|Δcolumna| ≤ 1`), sin consultar ni exponer legalidad.
-4. **Agente IA (Gemini API en backend):**
-   - El anfitrión puede invitar a la IA (`room:invite_ai`) únicamente cuando `status === 'waiting'`, eligiendo `easy` (*Fácil*), `medium` (*Medio*) o `hard` (*Difícil*). Si un invitado humano salió antes, el anfitrión puede continuar la posición actual contra la IA.
-   - La IA juega siempre con **Negras (`b`)**. Si la posición ya tenía turno de negras al invitarla, ejecuta su movimiento de inmediato; en caso contrario, responde tras cada movimiento válido de blancas.
-   - **Perfiles de dificultad y filtro previo ligero (`chess.js`):**
-     - **Fácil (`easy`):** Temperatura moderada (`0.55`) y `thinkingBudget: 128` (en Gemini 2.5) con prompt de principiante coherente (desarrollo simple y capturas obvias, evitando colgar la dama o torres gratis en 1 jugada salvo imprecisiones menores).
-     - **Medio (`medium`) y Difícil (`hard`):** Antes de consultar a Gemini, un filtro táctico ligero con `chess.js` evalúa las jugadas legales en 1 jugada: si existe **mate en 1 inmediato** (o única jugada legal), se ejecuta directamente; en caso contrario, filtra jugadas que permitan mate en 1 rival o blunders evidentes de material (`Δ ≤ -3` cuando existen alternativas seguras) y ordena las jugadas candidatas prioritarias antes de enviarlas en el prompt.
-     - **Difícil (`hard`):** Temperatura baja (`0.05`), `thinkingBudget: 2048` (en Gemini 2.5) y *system prompt* con lista de verificación obligatoria: mates en 1 propios/rivales, piezas colgadas propias/rivales, control del centro y desarrollo/seguridad del rey.
-   - El backend construye un prompt con el `FEN`, la dificultad y la lista explícita de jugadas candidatas legales en formato UCI (`chess.moves({ verbose: true })`), exigiendo respuesta JSON estructurada (`{ "move": "<uci>" }`) mediante `responseSchema`.
-   - Antes de aplicar la jugada, el servidor verifica que la sala no haya sido destruida ni abortada, que el `FEN` y el turno sigan vigentes y que el movimiento sea válido en `chess.js`.
-   - **Fallback garantizado:** Ante timeout (`GEMINI_TIMEOUT_MS`), error de API, JSON inválido o jugada ilegal (con hasta 1 reintento rápido solo ante jugada ilegal si queda tiempo), el servidor elige una jugada legal de respaldo reutilizando la evaluación táctica local (evitando blunders graves incluso en `easy`) y registra `WARNING` (`AI_MOVE_FALLBACK`), evitando bloquear la partida.
-   - **Cancelación limpia:** Todo cierre o destrucción de sala ejecuta `aiAbortController.abort()` dentro de `clearTimers(room)` y `destroyAllRooms()`.
-5. **Fin de partida:** Al producirse jaque mate, ahogado, triple repetición, material insuficiente o tablas por regla de 50 jugadas, `status` pasa a `'finished'`, se bloquean jugadas adicionales y se difunde el aviso del sistema. La posición final permanece visible hasta que el anfitrión pulse «Terminar juego», cierre la pestaña o venza el temporizador de inactividad.
+3. **Animación de ~1 segundo para la jugada del oponente (`ChessBoard.tsx`):**
+   - Se reproduce **únicamente** cuando mueve el oponente (humano o Stockfish), detectado mediante `moveSeq` incremental y `lastMove.color !== playerColor`. Nunca se anima la jugada propia ni la carga inicial/reconexión.
+   - Secuencia de ~1000 ms:
+     1. **~250 ms:** Resaltado breve de la casilla origen y la pieza a mover sobre la posición previa.
+     2. **~500 ms:** Desplazamiento fluido mediante una capa SVG flotante (`pointer-events: none`, `transform: translate3d(...)`) hacia la casilla destino. Soporta **enroque** (rey y torre animados en paralelo con `castleRook`), **coronación** (desplaza peón y asienta la pieza coronada) y **orientación invertida (`w`/`b`)**.
+     3. **~250 ms:** Asentamiento en el nuevo `FEN` y limpieza total de cualquier resaltado para mantener el tablero minimalista.
+4. **Coronación de peón:** El cliente abre `PromotionModal` (`q`, `r`, `b`, `n`) únicamente cuando detecta un intento geométrico de peón avanzando a su fila de coronación (`7→8` blancas, `2→1` negras con `|Δcolumna| ≤ 1`), sin consultar ni exponer legalidad.
+5. **Agente IA local con Stockfish WASM en Web Worker:**
+   - El anfitrión puede invitar a la IA (`room:invite_ai`) únicamente cuando `status === 'waiting'`, eligiendo `easy` (*Fácil*), `medium` (*Medio*) o `hard` (*Difícil*). Si un invitado humano salió antes, el anfitrión puede continuar la posición actual contra Stockfish.
+   - Calibración UCI en el Web Worker single-threaded lite del cliente:
+     - **Fácil (`easy`):** `Skill Level = 2`, `depth = 5`, `movetime = 250 ms`.
+     - **Medio (`medium`):** `Skill Level = 10`, `depth = 10`, `movetime = 600 ms`.
+     - **Difícil (`hard`):** `Skill Level = 20`, `depth = 15`, `movetime = 1200 ms`.
+   - Stockfish juega con **Negras (`b`)** en el navegador del anfitrión y envía la jugada calculada al servidor mediante `game:ai_move`; el servidor valida legalidad en `chess.js`, registra la jugada en `room.moves`, reinicia el timer 30 + 2 min y difunde `game:state` (disparando la animación de ~1 s). Si el anfitrión reconecta dentro de los 20 s de gracia y es turno de negras, el cliente retoma automáticamente el cálculo de Stockfish.
+6. **Fin de partida y análisis post-partida (`Stockfish` + `Gemini API`):**
+   - Al producirse jaque mate, ahogado, triple repetición, material insuficiente o tablas por regla de 50 jugadas, `status` pasa a `'finished'`, se bloquean jugadas adicionales, se difunde el aviso del sistema y se adjunta `moves` efímero para habilitar análisis.
+   - En `status === 'finished'` aparece el botón **«Analizar partida»** junto a **«Terminar juego»** (anfitrión) o **«Salir de la partida»** (invitado humano), disponible para ambos jugadores en partidas humano vs. humano y para el anfitrión en partidas contra Stockfish, enfocado en la perspectiva de su propio color.
+   - **Etapa 1 (Cliente — Stockfish):** El Web Worker evalúa la secuencia de posiciones (`depth = 10`, `movetime = 180 ms` por posición, con indicador de progreso y cancelación) y extrae los **3 a 5 momentos críticos** por caída de centipeones (`inaccuracy`: `50–119 cp`, `mistake`: `120–249 cp`, `blunder`: `≥ 250 cp` o mate perdido/concedido) junto con la mejor jugada alternativa.
+   - **Etapa 2 (Backend — `game:analyze` + `geminiAnalyzer.ts`):** El cliente envía esos momentos críticos al servidor; el backend valida el payload, adjunta resultado/PGN efímero desde RAM e invoca Gemini API (`responseSchema` JSON) devolviendo `{ summary, weaknesses[], keyMistakes[] }` en español para `AnalysisModal.tsx` (con caché en RAM por sala/color y fallback técnico en español si Gemini falla o no está configurado).
+   - **Cancelación limpia:** Todo cierre o destrucción de sala ejecuta `analysisAbortController.abort()` dentro de `clearTimers(room)` y `destroyAllRooms()`.
 
 ---
 
@@ -120,4 +128,4 @@ Pensada para sobrevivir cambios de app en móvil (p. ej. compartir el enlace por
 3. **Cancelación por actividad:** Cualquier jugada válida durante los 2 minutos limpia `warningTimer`, `closeTimer` e `inactivityClosesAt`, reinicia el ciclo de 30 minutos y limpia la alerta en los clientes al difundirse `game:state`.
 4. **Fase 2 (2 minutos después sin movimientos — `INACTIVITY_CLOSE_GRACE_MS`):**
    - `closeTimer` se limpia (`closeTimer = null`), destruye la sala (`INACTIVITY_TIMEOUT`), libera memoria y emite `room:closed` a todos los participantes.
-5. **Garantía contra fugas de memoria:** `clearTimers(room)` limpia de forma obligatoria los 4 temporizadores (`warningTimer`, `closeTimer`, `hostDisconnectTimer`, `guestDisconnectTimer`) y aborta cualquier llamada IA pendiente (`aiAbortController?.abort()`) en todos los caminos de cierre (`destroyRoom` y `destroyAllRooms`).
+5. **Garantía contra fugas de memoria:** `clearTimers(room)` limpia de forma obligatoria los 4 temporizadores (`warningTimer`, `closeTimer`, `hostDisconnectTimer`, `guestDisconnectTimer`) y aborta cualquier análisis Gemini pendiente (`analysisAbortController?.abort()`) en todos los caminos de cierre (`destroyRoom` y `destroyAllRooms`).

@@ -31,7 +31,24 @@ export default defineConfig({
         ],
       },
       workbox: {
+        globIgnores: ['stockfish/**'],
         navigateFallbackDenylist: [/^\/socket\.io/, /^\/health/, /^\/api\//],
+        runtimeCaching: [
+          {
+            urlPattern: /^\/stockfish\/.*\.(?:js|wasm)$/,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'stockfish-wasm-cache',
+              expiration: {
+                maxEntries: 6,
+                maxAgeSeconds: 60 * 60 * 24 * 365,
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+            },
+          },
+        ],
       },
     }),
   ],

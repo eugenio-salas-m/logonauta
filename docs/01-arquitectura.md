@@ -13,23 +13,28 @@ Logonauta es una aplicación web full-stack en TypeScript de ajedrez en tiempo r
 
 ```mermaid
 flowchart LR
-    U["Navegador / PWA (Cliente React)"] -->|HTTPS / WSS| CF["Cloudflare Worker (Reverse Proxy)"]
+    subgraph Client_Browser["Navegador / PWA (Cliente React)"]
+        UI["UI React + ChessBoard (Pointer Events + Animación)"]
+        SF["Web Worker: Stockfish WASM (single-threaded lite)"]
+        UI <-->|UCI: jugadas IA + análisis táctico| SF
+    end
+    UI -->|HTTPS / WSS| CF["Cloudflare Worker (Reverse Proxy)"]
     CF -->|HTTPS / WSS| CR["Google Cloud Run (southamerica-west1, max-instances: 1)"]
     subgraph CR_Container["Contenedor Node 22 Alpine (:8080)"]
-        EX["Express (Estáticos + SPA + /health + /api)"]
+        EX["Express (Estáticos + /stockfish WASM + SPA + /health + /api)"]
         IO["Socket.io Server"]
-        RM["RoomManager (Map en RAM + chess.js + Timers)"]
-        AI["GeminiAgent (fetch nativo + AbortController)"]
+        RM["RoomManager (Map en RAM + chess.js + moves efímeros + Timers)"]
+        AN["GeminiAnalyzer (fetch nativo + AbortController)"]
         LOG["Logger JSON (stdout -> Cloud Logging)"]
     end
     CR --> EX
     CR --> IO
     IO --> RM
     EX --> RM
-    RM --> AI
-    AI -->|HTTPS + x-goog-api-key| GEM["Gemini API (generativelanguage.googleapis.com)"]
+    RM -->|Solo post-partida: game:analyze| AN
+    AN -->|HTTPS + x-goog-api-key| GEM["Gemini API (generativelanguage.googleapis.com)"]
     RM --> LOG
-    AI --> LOG
+    AN --> LOG
 ```
 
 ---
@@ -42,14 +47,15 @@ flowchart LR
 - **Estilos:** Tailwind CSS `^3.4.17` + PostCSS `^8.4.49` + Autoprefixer `^10.4.20`
 - **PWA:** `vite-plugin-pwa ^0.21.1` (Workbox en modo `generateSW`)
 - **Tiempo real y ajedrez:** `socket.io-client ^4.8.1`, `chess.js ^1.1.0`
+- **Motor IA y análisis táctico en navegador:** Stockfish WASM **single-threaded lite** (`stockfish`) ejecutado en un Web Worker dedicado (`client/src/services/stockfishEngine.ts`). Al ser single-threaded no utiliza `SharedArrayBuffer`, por lo que no requiere cabeceras COOP/COEP ni cambios en Cloudflare Worker y funciona de forma uniforme en iOS Safari, Android Chrome y desktop sin consumir CPU de Cloud Run ni cuota de Gemini durante la partida.
 - **Ruteo:** History API nativa (`/`, `/sala/:roomId`) gestionada en `client/src/hooks/useChessRoom.ts` (sin router externo, para mantener la instancia del socket viva durante la transición de `/` a `/sala/:roomId`).
 
 ### Backend (`/server`)
 - **Runtime:** Node.js 22 (ESM, `"type": "module"`)
 - **Lenguaje:** TypeScript `^5.7.2` (`module: "NodeNext"`, `strict: true`, `sourceMap: false`)
 - **HTTP y WebSockets:** Express `^4.21.2`, Socket.io `^4.8.1`
-- **Motor de reglas:** `chess.js ^1.1.0` (fuente única de verdad para validación de movimientos y detección de fin de partida)
-- **Agente IA:** `server/src/ai/geminiAgent.ts` usando `fetch` nativo de Node 22 contra Gemini REST API (`v1beta/models/{model}:generateContent`) con cabecera `x-goog-api-key` (nunca expuesta al cliente ni en query string), salida JSON estructurada (`responseSchema`) y cancelación con `AbortController`
+- **Motor de reglas:** `chess.js ^1.1.0` (fuente única de verdad para validación de movimientos, registro efímero de jugadas en RAM y detección de fin de partida)
+- **Analizador post-partida:** `server/src/ai/geminiAnalyzer.ts` usando `fetch` nativo de Node 22 contra Gemini REST API (`v1beta/models/{model}:generateContent`) con cabecera `x-goog-api-key` (nunca expuesta al cliente ni en query string), salida JSON estructurada (`responseSchema`) en español y cancelación con `AbortController`
 - **Desarrollo:** `tsx ^4.19.2` (solo `devDependencies`, excluido de la imagen final)
 
 ---
@@ -66,27 +72,29 @@ Logonauta/
 ├── docs/                             # Especificaciones técnicas y funcionales (fuente de verdad)
 ├── client/
 │   ├── index.html
-│   ├── vite.config.ts                # React + VitePWA + proxy dev (/socket.io, /health, /api)
+│   ├── vite.config.ts                # React + VitePWA (Workbox CacheFirst para /stockfish/*) + proxy dev
 │   ├── tailwind.config.ts
-│   ├── public/                       # favicon.svg, icon-192.png, icon-512.png
+│   ├── public/                       # favicon.svg, icon-192.png, icon-512.png, stockfish/* (JS + WASM)
 │   └── src/
 │       ├── main.tsx
 │       ├── App.tsx
 │       ├── types/socket.ts           # Espejo exacto de server/src/types/socket.ts
-│       ├── services/socket.ts        # Cliente Socket.io con reconexión controlada
-│       ├── hooks/useChessRoom.ts     # Estado de sala, reconexión, pagehide beacon y SW update
+│       ├── services/
+│       │   ├── socket.ts             # Cliente Socket.io con reconexión controlada
+│       │   └── stockfishEngine.ts    # Wrapper UCI de Web Worker Stockfish WASM (juego + análisis)
+│       ├── hooks/useChessRoom.ts     # Estado de sala, turno Stockfish, análisis, reconexión y SW update
 │       └── components/               # HomeScreen, GameScreen, ChessBoard, ChessPieceSvg,
-│                                     # AppLogo, InviteModal, PromotionModal, SystemNotice
+│                                     # AppLogo, InviteModal, PromotionModal, AnalysisModal, SystemNotice
 └── server/
     ├── package.json
     ├── tsconfig.json
     └── src/
-        ├── index.ts                  # Express, Cache-Control, Socket.io, /health, beacon-exit, SIGTERM
+        ├── index.ts                  # Express, Cache-Control, MIME WASM, Socket.io, /health, beacon-exit, SIGTERM
         ├── config.ts                 # Variables de entorno y defaults (incl. Gemini API)
         ├── types/socket.ts           # Contratos tipados de Socket.io
         ├── utils/logger.ts           # Logger JSON en una línea por stdout (Cloud Logging)
-        ├── ai/geminiAgent.ts         # Cliente Gemini API (JSON estructurado, timeout y fallback legal)
-        ├── rooms/roomManager.ts      # Estado en RAM, reglas, timers 30+2 min, gracia 20 s y turno IA
+        ├── ai/geminiAnalyzer.ts      # Analizador post-partida con Gemini API (JSON estructurado en español)
+        ├── rooms/roomManager.ts      # Estado en RAM, moves efímeros, timers 30+2 min, gracia 20 s y game:analyze
         └── socket/registerHandlers.ts # Validación defensiva y wiring de eventos Socket.io
 ```
 
@@ -110,7 +118,7 @@ gcloud run deploy logonauta \
   --max-instances 1 \
   --timeout 3600 \
   --set-secrets="GEMINI_API_KEY=gemini-api-key:latest" \
-  --set-env-vars="GEMINI_MODEL=gemini-2.5-flash,GEMINI_TIMEOUT_MS=12000,MAX_ACTIVE_AI_ROOMS=50"
+  --set-env-vars="GEMINI_MODEL=gemini-2.5-flash,GEMINI_TIMEOUT_MS=20000,MAX_CONCURRENT_ANALYSES=10"
 ```
 
 > **Secreto de Gemini API:** `GEMINI_API_KEY` debe almacenarse en Google Cloud Secret Manager (`gemini-api-key`) con el rol `roles/secretmanager.secretAccessor` otorgado a la Service Account de Cloud Run. El contenedor realiza egress HTTPS directo hacia `generativelanguage.googleapis.com`; el cliente y el Cloudflare Worker nunca acceden a la llave ni a la API de Gemini.
@@ -145,6 +153,7 @@ Configuradas en `server/src/index.ts` mediante `setHeaders` de `express.static` 
 | `sw.js`, `registerSW.js`, `manifest.webmanifest` | `no-cache, no-store, must-revalidate` | Evita que el navegador quede atrapado en un Service Worker viejo. |
 | `/health` | `no-cache, no-store, must-revalidate` | Lectura siempre en vivo del estado y número de salas activas. |
 | `/assets/*` (JS y CSS con hash de Vite) | `public, max-age=31536000, immutable` | Activos inmutables con content-hash; caché agresivo seguro. |
+| `/stockfish/*` (worker JS y `.wasm` versionados) | `public, max-age=31536000, immutable` (`Content-Type: application/wasm` en `.wasm`) | Evita redescargar el binario WASM en partidas y análisis posteriores. |
 | Otros estáticos (`favicon.svg`, `icon-192.png`, `icon-512.png`) | `public, max-age=86400` | Caché moderado de 24 h para iconos. |
 
 ---
@@ -155,7 +164,7 @@ Definida en `client/vite.config.ts` con `vite-plugin-pwa`:
 
 - **Modo de registro:** `registerType: 'autoUpdate'` (Workbox genera `self.skipWaiting()`, `clientsClaim()` y `cleanupOutdatedCaches()`).
 - **Manifiesto:** `name: "Logonauta"`, `short_name: "Logonauta"`, `description: "Ajedrez sin distracciones"`, `display: "standalone"`, `start_url: "/"`, `theme_color: "#09090b"`, `background_color: "#09090b"`, iconos PNG de `192x192` y `512x512` (`any maskable`) generados desde el isotipo SVG oficial (`#0F172A`, `#0EA5E9`, `#F97316`, `#FFFFFF`), además de `favicon.svg` y `apple-touch-icon` en `client/index.html`. Se mantienen intactas las políticas de `Cache-Control` (`public, max-age=86400` para iconos/favicon y `no-cache, no-store, must-revalidate` para `sw.js`, `manifest.webmanifest` e `index.html`).
-- **Exclusión de rutas dinámicas:** `workbox.navigateFallbackDenylist: [/^\/socket\.io/, /^\/health/, /^\/api\//]`. No existe `runtimeCaching` sobre tráfico WebSocket ni API.
+- **Exclusión de rutas dinámicas y caché lazy de Stockfish WASM:** `workbox.navigateFallbackDenylist: [/^\/socket\.io/, /^\/health/, /^\/api\//]` y `workbox.globIgnores: ['stockfish/**']` (evita superar el límite de precaché de `2 MiB` y no penaliza la primera carga a jugadores humano vs. humano). Se añade `runtimeCaching` con estrategia `CacheFirst` para `/^\/stockfish\//` (`cacheName: 'stockfish-wasm-cache'`), cacheando el binario WASM bajo demanda al usar IA o análisis post-partida. No existe `runtimeCaching` sobre tráfico WebSocket ni API.
 - **Actualización segura sin cortar partidas:** En `client/src/hooks/useChessRoom.ts`, al volver la pestaña a primer plano (`visibilitychange` → `visible`) y **solo cuando no hay una partida activa** (`!activeRoomRef.current`), el cliente invoca `navigator.serviceWorker.getRegistration().then(r => r?.update())`. Durante una partida activa nunca se fuerza recarga.
 
 ---
@@ -173,10 +182,10 @@ Definida en `client/vite.config.ts` con `vite-plugin-pwa`:
 | `INACTIVITY_CLOSE_GRACE_MS` | `120000` (2 min) | Margen tras el aviso antes de destruir la sala. |
 | `RECONNECT_GRACE_MS` | `20000` (20 s) | Ventana de gracia en RAM para cortes de transporte. |
 | `MAX_ACTIVE_ROOMS` | `500` | Límite máximo de salas simultáneas en memoria. |
-| `GEMINI_API_KEY` | *(vacío)* | Secreto de Gemini API (solo backend). Si está vacío, `room:invite_ai` devuelve `AI_UNAVAILABLE`. |
+| `GEMINI_API_KEY` | *(vacío)* | Secreto de Gemini API (solo backend, usado en `game:analyze`). Si está vacío, el análisis usa fallback técnico local o devuelve `AI_UNAVAILABLE`. |
 | `GEMINI_MODEL` | `gemini-2.5-flash` | Modelo de Gemini invocado en `v1beta/models/{model}:generateContent`. |
-| `GEMINI_TIMEOUT_MS` | `12000` (12 s) | Tiempo máximo por jugada de Gemini antes de abortar y aplicar fallback legal. |
-| `MAX_ACTIVE_AI_ROOMS` | `50` | Límite máximo de salas simultáneas contra IA para proteger cuota y concurrencia. |
+| `GEMINI_TIMEOUT_MS` | `20000` (20 s) | Tiempo máximo para el análisis post-partida con Gemini antes de abortar y aplicar fallback. |
+| `MAX_CONCURRENT_ANALYSES` | `10` | Límite máximo de análisis post-partida concurrentes en Gemini API para proteger cuota. |
 | `CLIENT_DIST_PATH` | `../../client/dist` | Ruta al build estático del cliente (`/app/client/dist` en Docker). |
 
 ### Logs estructurados (`server/src/utils/logger.ts`)

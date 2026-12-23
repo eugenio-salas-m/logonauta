@@ -1,11 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import type {
   AiDifficulty,
+  GameAnalysisResult,
   GameStatePayload,
   PieceColor,
   PlayerRole,
   PromotionPiece,
 } from '../types/socket';
+import {
+  AnalysisModal,
+  type AnalysisProgressState,
+} from './AnalysisModal';
 import { AppLogo } from './AppLogo';
 import { ChessBoard } from './ChessBoard';
 import { InviteModal } from './InviteModal';
@@ -23,9 +28,16 @@ interface GameScreenProps {
   isAiThinking: boolean;
   isInvitingAi: boolean;
   showInviteModal: boolean;
+  showAnalysisModal: boolean;
+  analysisProgress: AnalysisProgressState | null;
+  analysisResult: GameAnalysisResult | null;
+  analysisUsedFallback: boolean;
+  analysisError: string | null;
   onOpenInviteModal: () => void;
   onCloseInviteModal: () => void;
   onInviteAi: (difficulty: AiDifficulty) => Promise<boolean>;
+  onAnalyzeGame: () => void;
+  onCloseAnalysisModal: () => void;
   onMove: (from: string, to: string, promotion?: PromotionPiece) => void;
   onEndGame: () => void;
   onLeaveGame: () => void;
@@ -61,9 +73,16 @@ export function GameScreen({
   isAiThinking,
   isInvitingAi,
   showInviteModal,
+  showAnalysisModal,
+  analysisProgress,
+  analysisResult,
+  analysisUsedFallback,
+  analysisError,
   onOpenInviteModal,
   onCloseInviteModal,
   onInviteAi,
+  onAnalyzeGame,
+  onCloseAnalysisModal,
   onMove,
   onEndGame,
   onLeaveGame,
@@ -175,6 +194,10 @@ export function GameScreen({
         ? '¿Confirmar salida?'
         : 'Salir de la partida';
 
+  const canAnalyze =
+    gameState.status === 'finished' &&
+    Boolean(gameState.moves && gameState.moves.length > 0);
+
   return (
     <main className="flex min-h-full flex-col items-center justify-center px-4 py-6">
       <div className="flex w-full max-w-[min(88vw,560px)] flex-col items-center gap-4">
@@ -281,12 +304,24 @@ export function GameScreen({
 
         <ChessBoard
           fen={gameState.fen}
+          moveSeq={gameState.moveSeq}
+          lastMove={gameState.lastMove}
           playerColor={color}
           canMove={canMove}
           onMove={onMove}
         />
 
-        <footer className="flex w-full justify-end pt-1">
+        <footer className="flex w-full flex-wrap items-center justify-end gap-2 pt-1">
+          {canAnalyze && (
+            <button
+              type="button"
+              onClick={onAnalyzeGame}
+              className="rounded-lg border border-sky-500/50 bg-sky-950/40 px-4 py-2 text-sm font-medium text-sky-100 transition hover:border-sky-400 hover:bg-sky-950/70"
+            >
+              Analizar partida
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleExitButtonClick}
@@ -305,6 +340,16 @@ export function GameScreen({
       {role === 'host' && showInviteModal && (
         <InviteModal inviteUrl={inviteUrl} onClose={onCloseInviteModal} />
       )}
+
+      <AnalysisModal
+        isOpen={showAnalysisModal}
+        progress={analysisProgress}
+        result={analysisResult}
+        usedFallback={analysisUsedFallback}
+        error={analysisError}
+        onRetry={onAnalyzeGame}
+        onClose={onCloseAnalysisModal}
+      />
     </main>
   );
 }

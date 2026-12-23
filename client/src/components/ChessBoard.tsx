@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -6,12 +7,18 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { Chess, type PieceSymbol } from 'chess.js';
-import type { PieceColor, PromotionPiece } from '../types/socket';
+import type {
+  LastMoveInfo,
+  PieceColor,
+  PromotionPiece,
+} from '../types/socket';
 import { ChessPieceSvg } from './ChessPieceSvg';
 import { PromotionModal } from './PromotionModal';
 
 interface ChessBoardProps {
   fen: string;
+  moveSeq: number;
+  lastMove?: LastMoveInfo;
   playerColor: PieceColor;
   canMove: boolean;
   onMove: (from: string, to: string, promotion?: PromotionPiece) => void;
@@ -48,9 +55,21 @@ interface GhostPieceState {
   size: number;
 }
 
+interface OpponentAnimationState {
+  phase: 'highlight' | 'slide' | 'settle';
+  prevFen: string;
+  nextFen: string;
+  move: LastMoveInfo;
+  slideActive: boolean;
+}
+
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] as const;
 const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'] as const;
 const DRAG_THRESHOLD_PX = 6;
+
+const HIGHLIGHT_MS = 250;
+const SLIDE_MS = 500;
+const SETTLE_MS = 250;
 
 function isPawnPromotionAttempt(
   piece: PieceInfo | null,
@@ -104,17 +123,45 @@ function squareFromPoint(
   return `${FILES[fileIndex]}${RANKS[rankIndex]}`;
 }
 
+function squareToGridCoords(
+  square: string,
+  playerColor: PieceColor
+): { col: number; row: number } {
+  const fileIndex = square.charCodeAt(0) - 97; // 'a' -> 0
+  const rankFromTop = 8 - Number.parseInt(square[1], 10); // '8' -> 0
+  return {
+    col: playerColor === 'w' ? fileIndex : 7 - fileIndex,
+    row: playerColor === 'w' ? rankFromTop : 7 - rankFromTop,
+  };
+}
+
 export function ChessBoard({
   fen,
+  moveSeq,
+  lastMove,
   playerColor,
   canMove,
   onMove,
 }: ChessBoardProps) {
   const boardRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<ActivePointerDrag | null>(null);
+  const prevFenRef = useRef<string>(fen);
+  const lastSeenSeqRef = useRef<number>(moveSeq);
+  const lastMoveRef = useRef<LastMoveInfo | undefined>(lastMove);
+  const pendingAnimRef = useRef<{
+    prevFen: string;
+    nextFen: string;
+    move: LastMoveInfo;
+  } | null>(null);
+  const animCleanupRef = useRef<(() => void) | null>(null);
+
+  lastMoveRef.current = lastMove;
 
   const [selectedSquare, setSelectedSquare] = useState<string | null>(null);
   const [ghostPiece, setGhostPiece] = useState<GhostPieceState | null>(null);
+  const [animState, setAnimState] = useState<OpponentAnimationState | null>(
+    null
+  );
   const [pendingPromotion, setPendingPromotion] = useState<{
     from: string;
     to: string;
@@ -127,8 +174,141 @@ export function ChessBoard({
     setPendingPromotion(null);
   }, [fen, canMove]);
 
+  const runOpponentAnimation = useCallback(
+    (prevFen: string, nextFen: string, move: LastMoveInfo) => {
+      if (animCleanupRef.current) {
+        animCleanupRef.current();
+        animCleanupRef.current = null;
+      }
+
+      let raf1 = 0;
+      let raf2 = 0;
+
+      setAnimState({
+        phase: 'highlight',
+        prevFen,
+        nextFen,
+        move,
+        slideActive: false,
+      });
+
+      const slideTimer = window.setTimeout(() => {
+        setAnimState((current) =>
+          current
+            ? { ...current, phase: 'slide', slideActive: false }
+            : null
+        );
+        raf1 = window.requestAnimationFrame(() => {
+          raf2 = window.requestAnimationFrame(() => {
+            setAnimState((current) =>
+              current && current.phase === 'slide'
+                ? { ...current, slideActive: true }
+                : current
+            );
+          });
+        });
+      }, HIGHLIGHT_MS);
+
+      const settleTimer = window.setTimeout(() => {
+        setAnimState((current) =>
+          current
+            ? { ...current, phase: 'settle', slideActive: false }
+            : null
+        );
+      }, HIGHLIGHT_MS + SLIDE_MS);
+
+      const finishTimer = window.setTimeout(() => {
+        setAnimState(null);
+        animCleanupRef.current = null;
+      }, HIGHLIGHT_MS + SLIDE_MS + SETTLE_MS);
+
+      animCleanupRef.current = () => {
+        window.clearTimeout(slideTimer);
+        window.clearTimeout(settleTimer);
+        window.clearTimeout(finishTimer);
+        if (raf1) window.cancelAnimationFrame(raf1);
+        if (raf2) window.cancelAnimationFrame(raf2);
+      };
+    },
+    []
+  );
+
+  useEffect(() => {
+    const prevFen = prevFenRef.current;
+    const prevSeq = lastSeenSeqRef.current;
+
+    if (moveSeq === prevSeq && prevFen === fen) {
+      return;
+    }
+
+    prevFenRef.current = fen;
+    lastSeenSeqRef.current = moveSeq;
+
+    const currentLastMove = lastMoveRef.current;
+    const shouldAnimateOpponent =
+      moveSeq > prevSeq &&
+      Boolean(currentLastMove) &&
+      currentLastMove!.color !== playerColor &&
+      prevFen !== fen;
+
+    if (!shouldAnimateOpponent || !currentLastMove) {
+      pendingAnimRef.current = null;
+      if (animCleanupRef.current) {
+        animCleanupRef.current();
+        animCleanupRef.current = null;
+      }
+      setAnimState(null);
+      return;
+    }
+
+    // Si la pestaña está en segundo plano (p. ej. al alternar entre anfitrión e invitado
+    // en el mismo navegador), difiere la animación hasta que la pestaña vuelva a ser visible.
+    if (document.visibilityState !== 'visible') {
+      pendingAnimRef.current = {
+        prevFen,
+        nextFen: fen,
+        move: currentLastMove,
+      };
+      setAnimState({
+        phase: 'highlight',
+        prevFen,
+        nextFen: fen,
+        move: currentLastMove,
+        slideActive: false,
+      });
+      return;
+    }
+
+    pendingAnimRef.current = null;
+    runOpponentAnimation(prevFen, fen, currentLastMove);
+  }, [fen, moveSeq, playerColor, runOpponentAnimation]);
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const pending = pendingAnimRef.current;
+      if (!pending) return;
+      pendingAnimRef.current = null;
+      runOpponentAnimation(pending.prevFen, pending.nextFen, pending.move);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (animCleanupRef.current) {
+        animCleanupRef.current();
+        animCleanupRef.current = null;
+      }
+    };
+  }, [runOpponentAnimation]);
+
+  const renderedFen =
+    animState && (animState.phase === 'highlight' || animState.phase === 'slide')
+      ? animState.prevFen
+      : fen;
+
   const { squares, pieceMap } = useMemo(() => {
-    const chess = new Chess(fen);
+    const chess = new Chess(renderedFen);
     const board = chess.board();
     const map = new Map<string, PieceInfo>();
     const list: SquareData[] = [];
@@ -156,7 +336,7 @@ export function ChessBoard({
     }
 
     return { squares: list, pieceMap: map };
-  }, [fen, playerColor]);
+  }, [renderedFen, playerColor]);
 
   function attemptMove(from: string, to: string) {
     if (!canMove || from === to) {
@@ -219,6 +399,10 @@ export function ChessBoard({
 
   function handleBoardPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (!canMove) return;
+    if (animState && animState.phase !== 'settle') return;
+    if (animState && animState.phase === 'settle') {
+      setAnimState(null);
+    }
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     if (dragRef.current !== null) return;
 
@@ -321,6 +505,22 @@ export function ChessBoard({
     setGhostPiece(null);
   }
 
+  const slidingPrimaryCoords =
+    animState?.phase === 'slide'
+      ? {
+          from: squareToGridCoords(animState.move.from, playerColor),
+          to: squareToGridCoords(animState.move.to, playerColor),
+        }
+      : null;
+
+  const slidingRookCoords =
+    animState?.phase === 'slide' && animState.move.castleRook
+      ? {
+          from: squareToGridCoords(animState.move.castleRook.from, playerColor),
+          to: squareToGridCoords(animState.move.castleRook.to, playerColor),
+        }
+      : null;
+
   return (
     <>
       <div
@@ -329,7 +529,7 @@ export function ChessBoard({
         onPointerMove={handleBoardPointerMove}
         onPointerUp={handleBoardPointerUp}
         onPointerCancel={handleBoardPointerCancel}
-        className="grid aspect-square w-full max-w-[min(88vw,560px)] touch-none select-none grid-cols-8 grid-rows-8 overflow-hidden rounded-xl border border-zinc-800 shadow-2xl"
+        className="relative grid aspect-square w-full max-w-[min(88vw,560px)] touch-none select-none grid-cols-8 grid-rows-8 overflow-hidden rounded-xl border border-zinc-800 shadow-2xl"
         role="grid"
         aria-label="Tablero de ajedrez"
       >
@@ -337,8 +537,20 @@ export function ChessBoard({
           const isLightSquare = (fileIndex + rankIndex) % 2 === 0;
           const isSelected = selectedSquare === square;
           const isDraggingOrigin = ghostPiece?.fromSquare === square;
+          const isAnimHighlightOrigin =
+            animState?.phase === 'highlight' &&
+            animState.move.from === square;
+          const isAnimSettleDest =
+            animState?.phase === 'settle' && animState.move.to === square;
+          const isHiddenDuringSlide =
+            animState?.phase === 'slide' &&
+            (animState.move.from === square ||
+              animState.move.castleRook?.from === square);
           const isMovablePiece = Boolean(
-            canMove && piece && piece.color === playerColor
+            canMove &&
+              (!animState || animState.phase === 'settle') &&
+              piece &&
+              piece.color === playerColor
           );
 
           return (
@@ -349,14 +561,31 @@ export function ChessBoard({
               className={`relative flex items-center justify-center p-1 ${
                 isLightSquare ? 'bg-board-light' : 'bg-board-dark'
               } ${isSelected ? 'ring-2 ring-inset ring-zinc-950/90' : ''} ${
-                isMovablePiece ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'
+                isAnimHighlightOrigin
+                  ? 'ring-2 ring-inset ring-amber-400/90'
+                  : ''
+              } ${
+                isAnimSettleDest
+                  ? 'ring-2 ring-inset ring-amber-400/60 transition-shadow duration-200'
+                  : ''
+              } ${
+                isMovablePiece
+                  ? 'cursor-grab active:cursor-grabbing'
+                  : 'cursor-default'
               }`}
             >
-              {piece && (
+              {isAnimHighlightOrigin && (
                 <div
-                  className={`h-full w-full ${
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 bg-amber-400/20"
+                />
+              )}
+
+              {piece && !isHiddenDuringSlide && (
+                <div
+                  className={`h-full w-full transition-transform duration-200 ${
                     isDraggingOrigin ? 'opacity-25' : 'opacity-100'
-                  }`}
+                  } ${isAnimHighlightOrigin ? 'scale-105' : ''}`}
                 >
                   <ChessPieceSvg type={piece.type} color={piece.color} />
                 </div>
@@ -364,6 +593,51 @@ export function ChessBoard({
             </div>
           );
         })}
+
+        {animState?.phase === 'slide' && slidingPrimaryCoords && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-30"
+          >
+            <div
+              className="absolute left-0 top-0 h-[12.5%] w-[12.5%] p-1 will-change-transform"
+              style={{
+                transform: animState.slideActive
+                  ? `translate3d(${slidingPrimaryCoords.to.col * 100}%, ${slidingPrimaryCoords.to.row * 100}%, 0)`
+                  : `translate3d(${slidingPrimaryCoords.from.col * 100}%, ${slidingPrimaryCoords.from.row * 100}%, 0)`,
+                transition: animState.slideActive
+                  ? `transform ${SLIDE_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`
+                  : 'none',
+              }}
+            >
+              <ChessPieceSvg
+                type={animState.move.piece}
+                color={animState.move.color}
+                className="h-full w-full drop-shadow-lg"
+              />
+            </div>
+
+            {slidingRookCoords && (
+              <div
+                className="absolute left-0 top-0 h-[12.5%] w-[12.5%] p-1 will-change-transform"
+                style={{
+                  transform: animState.slideActive
+                    ? `translate3d(${slidingRookCoords.to.col * 100}%, ${slidingRookCoords.to.row * 100}%, 0)`
+                    : `translate3d(${slidingRookCoords.from.col * 100}%, ${slidingRookCoords.from.row * 100}%, 0)`,
+                  transition: animState.slideActive
+                    ? `transform ${SLIDE_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`
+                    : 'none',
+                }}
+              >
+                <ChessPieceSvg
+                  type="r"
+                  color={animState.move.color}
+                  className="h-full w-full drop-shadow-lg"
+                />
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {ghostPiece && (

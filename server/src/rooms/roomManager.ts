@@ -1,15 +1,22 @@
 import crypto from 'node:crypto';
 import { Chess } from 'chess.js';
-import type { GeminiChessAgent } from '../ai/geminiAgent.js';
+import type { GeminiGameAnalyzer } from '../ai/geminiAnalyzer.js';
 import type {
   AiDifficulty,
+  CriticalMomentInput,
+  GameAnalysisResult,
+  GameAnalyzeResponse,
   GameMovePayload,
   GameMoveResponse,
   GameResult,
   GameStatePayload,
   InactivityWarningPayload,
+  LastMoveInfo,
   OpponentType,
   PieceColor,
+  PieceType,
+  PromotionPiece,
+  RecordedMove,
   RoomClosedPayload,
   RoomCloseReason,
   RoomCreateResponse,
@@ -22,6 +29,11 @@ import type {
 } from '../types/socket.js';
 import { logger } from '../utils/logger.js';
 
+interface CachedAnalysisEntry {
+  analysis: GameAnalysisResult;
+  usedFallback: boolean;
+}
+
 interface Room {
   id: string;
   hostSocketId: string | null;
@@ -30,9 +42,10 @@ interface Room {
   guestToken: string | null;
   opponentType: OpponentType;
   aiDifficulty?: AiDifficulty;
-  aiThinking: boolean;
-  aiAbortController: AbortController | null;
   chess: Chess;
+  moves: RecordedMove[];
+  moveSeq: number;
+  lastMove?: LastMoveInfo;
   status: RoomStatus;
   result?: GameResult;
   createdAt: number;
@@ -42,6 +55,8 @@ interface Room {
   closeTimer: NodeJS.Timeout | null;
   hostDisconnectTimer: NodeJS.Timeout | null;
   guestDisconnectTimer: NodeJS.Timeout | null;
+  analysisAbortController: AbortController | null;
+  cachedAnalysis: Partial<Record<PieceColor, CachedAnalysisEntry>>;
 }
 
 export interface RoomManagerCallbacks {
@@ -55,8 +70,6 @@ export interface RoomManagerCallbacks {
     hostSocketId: string | null,
     payload: RoomPresencePayload
   ) => void;
-  onGameState: (roomId: string, payload: GameStatePayload) => void;
-  onAiThinking: (roomId: string, thinking: boolean) => void;
 }
 
 export interface RoomManagerOptions {
@@ -64,8 +77,8 @@ export interface RoomManagerOptions {
   inactivityCloseGraceMs: number;
   reconnectGraceMs: number;
   maxActiveRooms: number;
-  maxActiveAiRooms: number;
-  aiAgent: GeminiChessAgent;
+  maxConcurrentAnalyses: number;
+  analyzer: GeminiGameAnalyzer;
   callbacks: RoomManagerCallbacks;
 }
 
@@ -96,18 +109,15 @@ export interface LeaveRoomOutcome {
 export interface MoveOutcome {
   response: GameMoveResponse;
   state?: GameStatePayload;
-  shouldTriggerAiTurn?: boolean;
 }
 
 export interface InviteAiOutcome {
   response: RoomInviteAiResponse;
-  shouldTriggerAiTurn?: boolean;
 }
 
 export interface ReconnectOutcome {
   response: RoomReconnectResponse;
   replacedSocketId?: string;
-  aiThinking?: boolean;
   opponentNotification?: {
     socketId: string;
     notice: string;
@@ -139,6 +149,13 @@ function formatGraceLabel(ms: number): string {
   return totalSeconds === 1 ? '1 segundo' : `${totalSeconds} segundos`;
 }
 
+function toPromotionPiece(value: string | undefined): PromotionPiece | undefined {
+  if (value === 'q' || value === 'r' || value === 'b' || value === 'n') {
+    return value;
+  }
+  return undefined;
+}
+
 export class RoomManager {
   private readonly rooms = new Map<string, Room>();
   private readonly socketToRoom = new Map<string, string>();
@@ -146,32 +163,23 @@ export class RoomManager {
   private readonly inactivityCloseGraceMs: number;
   private readonly reconnectGraceMs: number;
   private readonly maxActiveRooms: number;
-  private readonly maxActiveAiRooms: number;
-  private readonly aiAgent: GeminiChessAgent;
+  private readonly maxConcurrentAnalyses: number;
+  private readonly analyzer: GeminiGameAnalyzer;
   private readonly callbacks: RoomManagerCallbacks;
+  private activeAnalysesCount = 0;
 
   constructor(options: RoomManagerOptions) {
     this.inactivityWarningMs = options.inactivityWarningMs;
     this.inactivityCloseGraceMs = options.inactivityCloseGraceMs;
     this.reconnectGraceMs = options.reconnectGraceMs;
     this.maxActiveRooms = options.maxActiveRooms;
-    this.maxActiveAiRooms = options.maxActiveAiRooms;
-    this.aiAgent = options.aiAgent;
+    this.maxConcurrentAnalyses = options.maxConcurrentAnalyses;
+    this.analyzer = options.analyzer;
     this.callbacks = options.callbacks;
   }
 
   getActiveRoomCount(): number {
     return this.rooms.size;
-  }
-
-  getActiveAiRoomCount(): number {
-    let count = 0;
-    for (const room of this.rooms.values()) {
-      if (room.opponentType === 'ai') {
-        count += 1;
-      }
-    }
-    return count;
   }
 
   getActiveRoomIds(): string[] {
@@ -219,9 +227,9 @@ export class RoomManager {
       hostToken,
       guestToken: null,
       opponentType: 'human',
-      aiThinking: false,
-      aiAbortController: null,
       chess: new Chess(),
+      moves: [],
+      moveSeq: 0,
       status: 'waiting',
       createdAt: now,
       lastActivityAt: now,
@@ -230,6 +238,8 @@ export class RoomManager {
       closeTimer: null,
       hostDisconnectTimer: null,
       guestDisconnectTimer: null,
+      analysisAbortController: null,
+      cachedAnalysis: {},
     };
 
     this.rooms.set(roomId, room);
@@ -421,162 +431,25 @@ export class RoomManager {
       };
     }
 
-    if (!this.aiAgent.isConfigured()) {
-      logger.warning(
-        'AI_UNAVAILABLE',
-        'Solicitud de agente IA rechazada: GEMINI_API_KEY no configurada',
-        { roomId }
-      );
-      return {
-        response: {
-          ok: false,
-          code: 'AI_UNAVAILABLE',
-          message: 'El agente IA no está disponible en este momento.',
-        },
-      };
-    }
-
-    const activeAiRooms = this.getActiveAiRoomCount();
-    if (activeAiRooms >= this.maxActiveAiRooms) {
-      logger.warning(
-        'MAX_AI_ROOMS_REACHED',
-        'Límite máximo de salas con IA alcanzado',
-        {
-          roomId,
-          activeAiRooms,
-          maxActiveAiRooms: this.maxActiveAiRooms,
-        }
-      );
-      return {
-        response: {
-          ok: false,
-          code: 'AI_UNAVAILABLE',
-          message:
-            'Se alcanzó el límite de partidas contra IA activas. Intenta más tarde.',
-        },
-      };
-    }
-
     room.opponentType = 'ai';
     room.aiDifficulty = difficulty;
     room.status = 'playing';
 
-    logger.info('AI_INVITED', 'Agente IA unido a la sala', {
+    logger.info('AI_INVITED', 'Motor Stockfish local activado para la sala', {
       roomId,
       difficulty,
-      model: this.aiAgent.getModelName(),
-      activeAiRooms: activeAiRooms + 1,
+      engine: 'stockfish-wasm-client',
       activeRooms: this.rooms.size,
     });
 
     const notice = `Partida iniciada contra IA (${DIFFICULTY_LABELS[difficulty]}). Juegas con blancas.`;
-    const shouldTriggerAiTurn = room.chess.turn() === 'b';
 
     return {
       response: {
         ok: true,
         state: this.buildGameState(room, notice),
       },
-      shouldTriggerAiTurn,
     };
-  }
-
-  async triggerAiTurn(roomId: string): Promise<void> {
-    const room = this.rooms.get(roomId);
-    if (
-      !room ||
-      room.status !== 'playing' ||
-      room.opponentType !== 'ai' ||
-      !room.aiDifficulty ||
-      room.chess.turn() !== 'b' ||
-      room.aiThinking
-    ) {
-      return;
-    }
-
-    const expectedFen = room.chess.fen();
-    const difficulty = room.aiDifficulty;
-    const controller = new AbortController();
-    room.aiAbortController = controller;
-    room.aiThinking = true;
-
-    this.callbacks.onAiThinking(roomId, true);
-
-    try {
-      const aiMove = await this.aiAgent.chooseMove({
-        roomId,
-        fen: expectedFen,
-        difficulty,
-        signal: controller.signal,
-      });
-
-      if (
-        controller.signal.aborted ||
-        this.rooms.get(roomId) !== room ||
-        room.status !== 'playing' ||
-        room.opponentType !== 'ai' ||
-        room.chess.fen() !== expectedFen ||
-        room.chess.turn() !== 'b'
-      ) {
-        return;
-      }
-
-      const applied = room.chess.move({
-        from: aiMove.from,
-        to: aiMove.to,
-        promotion: aiMove.promotion,
-      });
-
-      if (!applied) {
-        return;
-      }
-
-      room.lastActivityAt = Date.now();
-      this.scheduleInactivityWarning(room);
-
-      const result = this.evaluateGameResult(room.chess, 'b');
-      if (result) {
-        room.status = 'finished';
-        room.result = result;
-      }
-
-      let notice: string | undefined;
-      if (result) {
-        notice = this.formatGameResultNotice(result);
-      } else if (room.chess.inCheck()) {
-        notice = 'Jaque a las blancas.';
-      }
-
-      logger.info('AI_MOVE_APPLIED', 'Jugada de agente IA aplicada', {
-        roomId,
-        difficulty,
-        model: this.aiAgent.getModelName(),
-        usedFallback: aiMove.usedFallback,
-        latencyMs: aiMove.latencyMs,
-      });
-
-      room.aiThinking = false;
-      this.callbacks.onAiThinking(roomId, false);
-      this.callbacks.onGameState(roomId, this.buildGameState(room, notice));
-    } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') {
-        return;
-      }
-      logger.error('AI_TURN_ERROR', 'Error inesperado durante turno de IA', {
-        roomId,
-        errorMessage: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      if (room.aiAbortController === controller) {
-        room.aiAbortController = null;
-        if (room.aiThinking) {
-          room.aiThinking = false;
-          if (this.rooms.get(roomId) === room) {
-            this.callbacks.onAiThinking(roomId, false);
-          }
-        }
-      }
-    }
   }
 
   reconnectRoom(
@@ -642,7 +515,6 @@ export class RoomManager {
 
       return {
         replacedSocketId: previousSocketId,
-        aiThinking: room.aiThinking,
         response: {
           ok: true,
           roomId,
@@ -721,61 +593,162 @@ export class RoomManager {
       return { response: { ok: false, code: 'NOT_IN_ROOM' } };
     }
 
-    if (room.status === 'finished') {
-      return { response: { ok: false, code: 'GAME_FINISHED' } };
+    return this.applyValidatedMove(room, playerColor, payload);
+  }
+
+  makeAiMove(socketId: string, payload: GameMovePayload): MoveOutcome {
+    const room = this.rooms.get(payload.roomId);
+    if (!room) {
+      return { response: { ok: false, code: 'ROOM_NOT_FOUND' } };
     }
 
-    const hasOpponent =
-      room.opponentType === 'ai' || Boolean(room.guestSocketId);
-    if (!room.hostSocketId || !hasOpponent) {
-      return { response: { ok: false, code: 'WAITING_FOR_OPPONENT' } };
+    if (room.hostSocketId !== socketId || room.opponentType !== 'ai') {
+      return { response: { ok: false, code: 'FORBIDDEN' } };
     }
 
-    if (room.chess.turn() !== playerColor) {
-      return { response: { ok: false, code: 'NOT_YOUR_TURN' } };
+    return this.applyValidatedMove(room, 'b', payload);
+  }
+
+  async analyzeGame(
+    socketId: string,
+    roomId: string,
+    criticalMoments: CriticalMomentInput[]
+  ): Promise<GameAnalyzeResponse> {
+    const room = this.rooms.get(roomId);
+    if (!room) {
+      return {
+        ok: false,
+        code: 'ROOM_NOT_FOUND',
+        message: 'La partida ya no existe o fue cerrada.',
+      };
     }
+
+    const playerColor = this.getPlayerColor(room, socketId);
+    if (!playerColor) {
+      return {
+        ok: false,
+        code: 'NOT_IN_ROOM',
+        message: 'No perteneces a esta sala.',
+      };
+    }
+
+    if (room.status !== 'finished') {
+      return {
+        ok: false,
+        code: 'GAME_NOT_FINISHED',
+        message: 'El análisis solo está disponible al finalizar la partida.',
+      };
+    }
+
+    const cached = room.cachedAnalysis[playerColor];
+    if (cached) {
+      return {
+        ok: true,
+        analysis: cached.analysis,
+        usedFallback: cached.usedFallback,
+      };
+    }
+
+    if (room.analysisAbortController) {
+      return {
+        ok: false,
+        code: 'ANALYSIS_IN_PROGRESS',
+        message: 'Ya hay un análisis en curso para esta partida.',
+      };
+    }
+
+    if (this.activeAnalysesCount >= this.maxConcurrentAnalyses) {
+      logger.warning(
+        'MAX_ANALYSES_REACHED',
+        'Límite máximo de análisis concurrentes alcanzado',
+        {
+          roomId,
+          activeAnalysesCount: this.activeAnalysesCount,
+          maxConcurrentAnalyses: this.maxConcurrentAnalyses,
+        }
+      );
+      return {
+        ok: false,
+        code: 'AI_UNAVAILABLE',
+        message:
+          'El servicio de análisis está ocupado en este momento. Intenta en unos segundos.',
+      };
+    }
+
+    const controller = new AbortController();
+    room.analysisAbortController = controller;
+    this.activeAnalysesCount += 1;
+
+    logger.info('GAME_ANALYZE_STARTED', 'Iniciando análisis post-partida', {
+      roomId,
+      playerColor,
+      totalMoves: room.moves.length,
+      criticalMomentsCount: criticalMoments.length,
+      model: this.analyzer.getModelName(),
+    });
 
     try {
-      const move = room.chess.move({
-        from: payload.from,
-        to: payload.to,
-        promotion: payload.promotion,
+      const outcome = await this.analyzer.analyzeGame({
+        roomId,
+        playerColor,
+        opponentType: room.opponentType,
+        aiDifficulty: room.aiDifficulty,
+        result: room.result,
+        moves: room.moves,
+        criticalMoments,
+        signal: controller.signal,
       });
 
-      if (!move) {
-        return { response: { ok: false, code: 'ILLEGAL_MOVE' } };
+      if (controller.signal.aborted || this.rooms.get(roomId) !== room) {
+        return {
+          ok: false,
+          code: 'ROOM_NOT_FOUND',
+          message: 'La partida fue cerrada durante el análisis.',
+        };
       }
-    } catch {
-      return { response: { ok: false, code: 'ILLEGAL_MOVE' } };
+
+      room.cachedAnalysis[playerColor] = {
+        analysis: outcome.analysis,
+        usedFallback: outcome.usedFallback,
+      };
+
+      logger.info('GAME_ANALYZE_COMPLETED', 'Análisis post-partida completado', {
+        roomId,
+        playerColor,
+        usedFallback: outcome.usedFallback,
+        latencyMs: outcome.latencyMs,
+      });
+
+      return {
+        ok: true,
+        analysis: outcome.analysis,
+        usedFallback: outcome.usedFallback,
+      };
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') {
+        return {
+          ok: false,
+          code: 'ROOM_NOT_FOUND',
+          message: 'La partida fue cerrada durante el análisis.',
+        };
+      }
+
+      logger.error('GAME_ANALYZE_ERROR', 'Error inesperado analizando partida', {
+        roomId,
+        errorMessage: error instanceof Error ? error.message : String(error),
+      });
+
+      return {
+        ok: false,
+        code: 'AI_UNAVAILABLE',
+        message: 'No se pudo completar el análisis de la partida.',
+      };
+    } finally {
+      this.activeAnalysesCount = Math.max(0, this.activeAnalysesCount - 1);
+      if (room.analysisAbortController === controller) {
+        room.analysisAbortController = null;
+      }
     }
-
-    room.lastActivityAt = Date.now();
-    this.scheduleInactivityWarning(room);
-
-    const result = this.evaluateGameResult(room.chess, playerColor);
-    if (result) {
-      room.status = 'finished';
-      room.result = result;
-    }
-
-    let notice: string | undefined;
-    if (result) {
-      notice = this.formatGameResultNotice(result);
-    } else if (room.chess.inCheck()) {
-      const checkedSide = room.chess.turn() === 'w' ? 'blancas' : 'negras';
-      notice = `Jaque a las ${checkedSide}.`;
-    }
-
-    const shouldTriggerAiTurn =
-      room.opponentType === 'ai' &&
-      room.status === 'playing' &&
-      room.chess.turn() === 'b';
-
-    return {
-      response: { ok: true },
-      state: this.buildGameState(room, notice),
-      shouldTriggerAiTurn,
-    };
   }
 
   endGame(socketId: string, roomId: string): EndGameOutcome {
@@ -988,6 +961,102 @@ export class RoomManager {
     this.socketToRoom.clear();
   }
 
+  private applyValidatedMove(
+    room: Room,
+    playerColor: PieceColor,
+    payload: GameMovePayload
+  ): MoveOutcome {
+    if (room.status === 'finished') {
+      return { response: { ok: false, code: 'GAME_FINISHED' } };
+    }
+
+    const hasOpponent =
+      room.opponentType === 'ai' || Boolean(room.guestSocketId);
+    if (!room.hostSocketId || !hasOpponent) {
+      return { response: { ok: false, code: 'WAITING_FOR_OPPONENT' } };
+    }
+
+    if (room.chess.turn() !== playerColor) {
+      return { response: { ok: false, code: 'NOT_YOUR_TURN' } };
+    }
+
+    const fenBefore = room.chess.fen();
+    let appliedMove;
+    try {
+      appliedMove = room.chess.move({
+        from: payload.from,
+        to: payload.to,
+        promotion: payload.promotion,
+      });
+
+      if (!appliedMove) {
+        return { response: { ok: false, code: 'ILLEGAL_MOVE' } };
+      }
+    } catch {
+      return { response: { ok: false, code: 'ILLEGAL_MOVE' } };
+    }
+
+    const fenAfter = room.chess.fen();
+    const promotion = toPromotionPiece(appliedMove.promotion);
+
+    let castleRook: { from: string; to: string } | undefined;
+    if (appliedMove.isKingsideCastle()) {
+      castleRook =
+        playerColor === 'w'
+          ? { from: 'h1', to: 'f1' }
+          : { from: 'h8', to: 'f8' };
+    } else if (appliedMove.isQueensideCastle()) {
+      castleRook =
+        playerColor === 'w'
+          ? { from: 'a1', to: 'd1' }
+          : { from: 'a8', to: 'd8' };
+    }
+
+    const ply = room.moves.length + 1;
+    const moveNumber = Math.ceil(ply / 2);
+    room.moves.push({
+      ply,
+      moveNumber,
+      color: playerColor,
+      san: appliedMove.san,
+      uci: `${appliedMove.from}${appliedMove.to}${promotion ?? ''}`,
+      fenBefore,
+      fenAfter,
+    });
+
+    room.moveSeq += 1;
+    room.lastMove = {
+      from: appliedMove.from,
+      to: appliedMove.to,
+      color: playerColor,
+      piece: appliedMove.piece as PieceType,
+      promotion,
+      castleRook,
+    };
+
+    room.lastActivityAt = Date.now();
+    this.scheduleInactivityWarning(room);
+
+    const result = this.evaluateGameResult(room.chess, playerColor);
+    if (result) {
+      room.status = 'finished';
+      room.result = result;
+    }
+
+    let notice: string | undefined;
+    if (result) {
+      notice = this.formatGameResultNotice(result);
+    } else if (room.chess.inCheck()) {
+      const checkedSide = room.chess.turn() === 'w' ? 'blancas' : 'negras';
+      notice = `Jaque a las ${checkedSide}.`;
+    }
+
+    return {
+      response: { ok: true },
+      state: this.buildGameState(room, notice),
+    };
+  }
+
   private releaseGuestSeat(room: Room, reason: string): RoomPresencePayload {
     if (room.guestDisconnectTimer) {
       clearTimeout(room.guestDisconnectTimer);
@@ -1123,11 +1192,10 @@ export class RoomManager {
       clearTimeout(room.guestDisconnectTimer);
       room.guestDisconnectTimer = null;
     }
-    if (room.aiAbortController) {
-      room.aiAbortController.abort();
-      room.aiAbortController = null;
+    if (room.analysisAbortController) {
+      room.analysisAbortController.abort();
+      room.analysisAbortController = null;
     }
-    room.aiThinking = false;
   }
 
   private destroyRoom(room: Room, reason: RoomCloseReason): void {
@@ -1151,6 +1219,7 @@ export class RoomManager {
       roomId: room.id,
       reason,
       opponentType: room.opponentType,
+      totalMoves: room.moves.length,
       activeRooms: this.rooms.size,
       durationSeconds: Math.round((Date.now() - room.createdAt) / 1000),
     });
@@ -1204,6 +1273,9 @@ export class RoomManager {
       inCheck: room.chess.inCheck(),
       opponentType: room.opponentType,
       aiDifficulty: room.aiDifficulty,
+      moveSeq: room.moveSeq,
+      lastMove: room.lastMove,
+      moves: room.status === 'finished' ? room.moves : undefined,
       result: room.result,
       notice,
     };

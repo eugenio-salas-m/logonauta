@@ -64,10 +64,10 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
 - **Consecuencias:** Experiencia fluida y uniforme en desktop, tablets y teléfonos sin librerías externas.
 
 ### ADR-010: Agente IA en backend con Gemini API (`fetch` nativo + JSON estructurado + fallback + `AbortController`)
-- **Estado:** Aceptado y vigente.
+- **Estado:** Superado por ADR-012 y ADR-013.
 - **Contexto:** Permitir jugar contra una IA en 3 niveles (*Fácil*, *Medio*, *Difícil*) sin exponer `GEMINI_API_KEY` al cliente ni añadir dependencias pesadas al contenedor.
-- **Decisión:** Invocar la Gemini REST API (`v1beta/models/{model}:generateContent`, default `gemini-2.5-flash`) desde `server/src/ai/geminiAgent.ts` usando `fetch` nativo de Node 22 con cabecera `x-goog-api-key`, esquema JSON estricto (`responseSchema`), perfiles calibrados por dificultad (`easy` con `temperature: 0.55` / `thinkingBudget: 128`, `medium` con `0.35` / `512`, `hard` con `0.05` / `2048` + checklist táctico obligatorio), filtro previo ligero con `chess.js` en `medium`/`hard` (detección inmediata de mate en 1 y filtrado de blunders evidentes de material antes de invocar al LLM), validación con `chess.js`, cancelación con `AbortController` al destruir salas, tope `MAX_ACTIVE_AI_ROOMS` (`50`) y fallback heurístico local ante timeout (`GEMINI_TIMEOUT_MS = 12000`) o jugada ilegal.
-- **Consecuencias:** La API key permanece custodiada en Secret Manager/backend, la partida nunca se congela por fallos del LLM y no quedan peticiones huérfanas en RAM al cerrarse una sala.
+- **Decisión:** Invocar la Gemini REST API (`v1beta/models/{model}:generateContent`, default `gemini-2.5-flash`) desde `server/src/ai/geminiAgent.ts` usando `fetch` nativo de Node 22 con cabecera `x-goog-api-key`, esquema JSON estricto (`responseSchema`), perfiles calibrados por dificultad y filtro táctico previo con `chess.js`.
+- **Consecuencias:** Reemplazado en `v1.4.0` por Stockfish WASM en cliente para juego en vivo (mejor fuerza táctica real, 0 cuota API y 0 CPU en Cloud Run) y reorientado a `geminiAnalyzer.ts` para diagnóstico pedagógico post-partida.
 
 ### ADR-011: Identidad visual SVG unificada y botón principal icónico
 - **Estado:** Aceptado y vigente.
@@ -75,9 +75,37 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
 - **Decisión:** Adoptar el isotipo SVG oficial (`#0F172A`, `#0EA5E9`, `#F97316`, `#FFFFFF`) en `client/public/favicon.svg` y en el componente reutilizable `AppLogo.tsx` (mostrado de forma discreta `24×24` en el encabezado de `GameScreen.tsx`), regenerar `icon-192.png` e `icon-512.png` desde la misma geometría vectorial para `manifest.webmanifest` / `apple-touch-icon` (con cache-busting `?v=2` en `client/index.html`), y convertir el botón principal de `HomeScreen.tsx` en el único control visible mediante el Caballo blanco de `ChessPieceSvg.tsx` (`type="n"`) con `aria-label="Jugar"` y texto oculto `sr-only`.
 - **Consecuencias:** Identidad consistente en navegador, móvil y PWA manteniendo intactas las políticas de `Cache-Control` y el minimalismo del MVP.
 
+### ADR-012: Motor IA local con Stockfish WASM (single-threaded lite) en Web Worker
+- **Estado:** Aceptado y vigente.
+- **Contexto:** Ejecutar jugadas IA mediante un LLM en backend consume cuota API por turno y añade latencia, mientras que ejecutar motores pesados en Cloud Run (`--max-instances 1`) compite por CPU con otras salas.
+- **Decisión:** Ejecutar Stockfish WASM **single-threaded lite** en un Web Worker del navegador (`client/src/services/stockfishEngine.ts`) calibrado en 3 niveles (`easy`: Skill 2 / depth 5 / 250 ms; `medium`: Skill 10 / depth 10 / 600 ms; `hard`: Skill 20 / depth 15 / 1200 ms), validando cada jugada en el servidor mediante `game:ai_move` y `chess.js`. Los archivos `/stockfish/*` se sirven con `Cache-Control: public, max-age=31536000, immutable` + `application/wasm`, se excluyen del precaché inicial de Workbox y se cachean bajo demanda con `CacheFirst`.
+- **Consecuencias:** Cero costo de API y cero CPU en Cloud Run durante las partidas IA, sin requerir cabeceras COOP/COEP (`SharedArrayBuffer`), manteniendo compatibilidad total con iOS, Android y Cloudflare Worker.
+
+### ADR-013: Análisis post-partida híbrido (Stockfish cliente + Gemini API backend con `moves` efímeros en RAM)
+- **Estado:** Aceptado y vigente.
+- **Contexto:** Ofrecer retroalimentación útil al terminar una partida sin almacenar datos en BD ni mostrar historial de jugadas durante el juego.
+- **Decisión:** Registrar un arreglo efímero `moves` en RAM dentro de `Room` (expuesto solo cuando `status === 'finished'` y eliminado al destruir la sala). Al pulsar «Analizar partida» (disponible para anfitrión e invitado al terminar), Stockfish WASM en cliente identifica los 3–5 momentos críticos por caída de centipeones y los envía vía `game:analyze` a `server/src/ai/geminiAnalyzer.ts`, que invoca Gemini API con `responseSchema` en español (`summary`, `weaknesses[]`, `keyMistakes[]`), protegido con `AbortController` en `clearTimers()`, `MAX_CONCURRENT_ANALYSES`, caché en RAM por sala/color y fallback estructurado local.
+- **Consecuencias:** Evaluación exacta de motor combinada con explicación pedagógica en español, costo mínimo de Gemini (solo bajo demanda al terminar) y cumplimiento estricto de los invariantes de memoria y privacidad.
+
+### ADR-014: Animación de ~1 segundo exclusiva para jugadas del oponente (`ChessBoard.tsx`)
+- **Estado:** Aceptado y vigente.
+- **Contexto:** En partidas rápidas o contra Stockfish, el cambio instantáneo del `FEN` dificulta seguir visualmente qué pieza movió el oponente sin violar la regla de cero resaltados persistentes.
+- **Decisión:** Emitir `moveSeq` y `lastMove` (incluyendo `castleRook` para enroque) desde el servidor y reproducir en `ChessBoard.tsx` una animación de ~1000 ms (250 ms resaltado origen → 500 ms desplazamiento en capa SVG flotante `translate3d` → 250 ms asentamiento y limpieza total) únicamente cuando `lastMove.color !== playerColor`, soportando enroque, coronación y orientación invertida (`w`/`b`).
+- **Consecuencias:** Lectura inmediata de la jugada rival conservando el tablero completamente limpio tras el asentamiento.
+
 ---
 
 ## Changelog técnico
+
+### v1.4.1 — Mejora de legibilidad del análisis post-partida en español cotidiano
+- **Contrato de análisis (`types/socket.ts`, `stockfishEngine.ts`, `registerHandlers.ts`):** `CriticalMomentInput` y `GameAnalysisMistake` incorporan explícitamente `pieceName`, `from`, `to`, `bestPieceName`, `bestFrom`, `bestTo`, `risk` y `betterOption`.
+- **Prompt y respaldo (`geminiAnalyzer.ts`):** Explicaciones redactadas en español cotidiano sin depender de notación SAN críptica, indicando pieza movida, casillas origen/destino, riesgo provocado y mejor alternativa.
+- **Tarjetas escaneables (`AnalysisModal.tsx`):** Cada momento crítico muestra encabezado con jugada, severidad y `Pieza: origen → destino`, seguido de líneas diferenciadas para *Qué provocó / Riesgo* y *Mejor opción*.
+
+### v1.4.0 — Stockfish WASM en cliente, análisis post-partida con Gemini y animación de jugadas rivales
+- **Stockfish WASM (`stockfishEngine.ts`, `vite.config.ts`, `server/src/index.ts`):** Migración de los 3 niveles de IA (*Fácil*, *Medio*, *Difícil*) a Stockfish single-threaded lite en Web Worker, nuevo evento `game:ai_move`, MIME `application/wasm`, caché inmutable en `/stockfish/*` y `CacheFirst` en Workbox fuera del precaché inicial.
+- **Análisis post-partida (`geminiAnalyzer.ts`, `AnalysisModal.tsx`, `game:analyze`):** Arreglo efímero `moves` en RAM (solo al finalizar), botón **«Analizar partida»** para ambos roles en `status === 'finished'`, barrido táctico local en Stockfish (3–5 momentos críticos) y diagnóstico estructurado en español con Gemini API (`summary`, `weaknesses[]`, `keyMistakes[]`) con caché en RAM, `AbortController` y fallback local.
+- **Animación del oponente (`ChessBoard.tsx`):** Secuencia de ~1000 ms (250 ms origen / 500 ms desplazamiento SVG `translate3d` / 250 ms asentamiento limpio) exclusiva para movimientos rivales con soporte de enroque, coronación y orientación `w`/`b`.
 
 ### v1.3.2 — Calibración de niveles IA y filtro táctico previo con `chess.js`
 - **Nivel Fácil (`geminiAgent.ts`):** Reducida la temperatura de `0.9` a `0.55`, agregado `thinkingBudget: 128` y refinado el prompt para juego principiante coherente (evitando regalar la dama gratis en 1 jugada salvo imprecisiones leves) y fallback menos ruidoso.

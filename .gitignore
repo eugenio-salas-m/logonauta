@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .vite/
+client/public/stockfish/
 *.log
 .env
 .env.*

@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { AnalysisProgressState } from '../components/AnalysisModal';
 import {
   createClientSocket,
   type TypedClientSocket,
 } from '../services/socket';
+import { StockfishEngine } from '../services/stockfishEngine';
 import type {
   AiDifficulty,
+  GameAnalysisResult,
   GameStatePayload,
   InactivityWarningPayload,
   PieceColor,
@@ -19,6 +22,8 @@ interface ActiveRoom {
   reconnectToken: string;
   gameState: GameStatePayload;
 }
+
+const MIN_AI_THINK_DISPLAY_MS = 320;
 
 function extractRoomIdFromPath(pathname: string): string | null {
   const match = pathname.match(/^\/sala\/([A-Za-z0-9_-]+)\/?$/);
@@ -76,6 +81,9 @@ function sendBeaconExit(roomId: string, token: string): void {
 
 export function useChessRoom() {
   const socketRef = useRef<TypedClientSocket | null>(null);
+  const stockfishRef = useRef<StockfishEngine | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const analysisAbortRef = useRef<AbortController | null>(null);
   const intentionalCloseRef = useRef(false);
   const activeRoomRef = useRef<ActiveRoom | null>(null);
   const isReconnectingRef = useRef(false);
@@ -95,6 +103,15 @@ export function useChessRoom() {
     number | null
   >(null);
 
+  // Post-game analysis state
+  const [showAnalysisModal, setShowAnalysisModal] = useState(false);
+  const [analysisProgress, setAnalysisProgress] =
+    useState<AnalysisProgressState | null>(null);
+  const [analysisResult, setAnalysisResult] =
+    useState<GameAnalysisResult | null>(null);
+  const [analysisUsedFallback, setAnalysisUsedFallback] = useState(false);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+
   activeRoomRef.current = activeRoom;
   isReconnectingRef.current = isReconnecting;
 
@@ -105,24 +122,61 @@ export function useChessRoom() {
     return socketRef.current;
   }, []);
 
-  const redirectToHome = useCallback((notice: string | null) => {
-    activeRoomRef.current = null;
-    isReconnectingRef.current = false;
-    setActiveRoom(null);
-    setShowInviteModal(false);
-    setInactivityClosesAt(null);
-    setInactivitySecondsLeft(null);
-    setIsConnecting(false);
-    setIsReconnecting(false);
-    setIsOpponentReconnecting(false);
-    setIsAiThinking(false);
-    setIsInvitingAi(false);
-    setSystemNotice(notice);
+  const getStockfish = useCallback((): StockfishEngine => {
+    if (!stockfishRef.current) {
+      stockfishRef.current = new StockfishEngine();
+    }
+    return stockfishRef.current;
+  }, []);
 
-    if (window.location.pathname !== '/') {
-      window.history.replaceState({}, '', '/');
+  const stopStockfishTasks = useCallback((terminateWorker: boolean) => {
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+      aiAbortRef.current = null;
+    }
+    if (analysisAbortRef.current) {
+      analysisAbortRef.current.abort();
+      analysisAbortRef.current = null;
+    }
+    if (terminateWorker && stockfishRef.current) {
+      stockfishRef.current.terminate();
+      stockfishRef.current = null;
     }
   }, []);
+
+  const redirectToHome = useCallback(
+    (notice: string | null) => {
+      stopStockfishTasks(true);
+      activeRoomRef.current = null;
+      isReconnectingRef.current = false;
+      setActiveRoom(null);
+      setShowInviteModal(false);
+      setShowAnalysisModal(false);
+      setAnalysisProgress(null);
+      setAnalysisResult(null);
+      setAnalysisUsedFallback(false);
+      setAnalysisError(null);
+      setInactivityClosesAt(null);
+      setInactivitySecondsLeft(null);
+      setIsConnecting(false);
+      setIsReconnecting(false);
+      setIsOpponentReconnecting(false);
+      setIsAiThinking(false);
+      setIsInvitingAi(false);
+      setSystemNotice(notice);
+
+      if (window.location.pathname !== '/') {
+        window.history.replaceState({}, '', '/');
+      }
+    },
+    [stopStockfishTasks]
+  );
+
+  useEffect(() => {
+    return () => {
+      stopStockfishTasks(true);
+    };
+  }, [stopStockfishTasks]);
 
   const applyInactivityWarning = useCallback(
     (warning: InactivityWarningPayload | null) => {
@@ -155,6 +209,112 @@ export function useChessRoom() {
     const timer = window.setInterval(updateRemaining, 1000);
     return () => window.clearInterval(timer);
   }, [inactivityClosesAt]);
+
+  // Trigger Stockfish Web Worker locally whenever it is Black's turn in an AI room
+  useEffect(() => {
+    const room = activeRoom;
+    if (
+      !room ||
+      room.role !== 'host' ||
+      room.gameState.opponentType !== 'ai' ||
+      !room.gameState.aiDifficulty ||
+      room.gameState.status !== 'playing' ||
+      room.gameState.turn !== 'b' ||
+      isReconnecting
+    ) {
+      return;
+    }
+
+    const { roomId } = room;
+    const { fen, aiDifficulty } = room.gameState;
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    setIsAiThinking(true);
+
+    if (import.meta.env.DEV) {
+      console.debug('[Logonauta:AI] Disparando turno Stockfish', {
+        roomId,
+        aiDifficulty,
+        fen,
+      });
+    }
+
+    const startedAt = Date.now();
+    const engine = getStockfish();
+
+    void engine
+      .computeMove(fen, aiDifficulty, controller.signal)
+      .then(async (move) => {
+        if (controller.signal.aborted) return;
+
+        const elapsed = Date.now() - startedAt;
+        if (elapsed < MIN_AI_THINK_DISPLAY_MS) {
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, MIN_AI_THINK_DISPLAY_MS - elapsed);
+          });
+        }
+
+        if (controller.signal.aborted) return;
+        const current = activeRoomRef.current;
+        const socket = socketRef.current;
+        if (
+          !current ||
+          current.roomId !== roomId ||
+          current.gameState.fen !== fen ||
+          !socket?.connected
+        ) {
+          return;
+        }
+
+        socket.emit(
+          'game:ai_move',
+          {
+            roomId,
+            from: move.from,
+            to: move.to,
+            promotion: move.promotion,
+          },
+          (response) => {
+            if (!response.ok) {
+              console.warn(
+                '[Logonauta:AI] Servidor rechazó game:ai_move:',
+                response.code,
+                move
+              );
+            }
+          }
+        );
+      })
+      .catch((error: unknown) => {
+        if (error instanceof Error && error.name === 'AbortError') return;
+        console.error('[Logonauta:AI] Error en turno Stockfish:', error);
+        setSystemNotice('No se pudo calcular la jugada de Stockfish.');
+      })
+      .finally(() => {
+        if (aiAbortRef.current === controller) {
+          aiAbortRef.current = null;
+          setIsAiThinking(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+      if (aiAbortRef.current === controller) {
+        aiAbortRef.current = null;
+        setIsAiThinking(false);
+      }
+    };
+  }, [
+    activeRoom?.roomId,
+    activeRoom?.role,
+    activeRoom?.gameState.fen,
+    activeRoom?.gameState.status,
+    activeRoom?.gameState.turn,
+    activeRoom?.gameState.opponentType,
+    activeRoom?.gameState.aiDifficulty,
+    isReconnecting,
+    getStockfish,
+  ]);
 
   useEffect(() => {
     const handlePageHide = (event: PageTransitionEvent) => {
@@ -279,13 +439,8 @@ export function useChessRoom() {
       setSystemNotice(payload.notice);
     };
 
-    const handleAiThinking = (payload: { thinking: boolean }) => {
-      setIsAiThinking(payload.thinking);
-    };
-
     const handleGameState = (state: GameStatePayload) => {
       setIsOpponentReconnecting(false);
-      setIsAiThinking(false);
       setActiveRoom((current) =>
         current
           ? {
@@ -344,7 +499,6 @@ export function useChessRoom() {
     socket.on('room:guest_left', handleGuestLeft);
     socket.on('room:opponent_reconnecting', handleOpponentReconnecting);
     socket.on('room:opponent_reconnected', handleOpponentReconnected);
-    socket.on('room:ai_thinking', handleAiThinking);
     socket.on('game:state', handleGameState);
     socket.on('room:inactivity_warning', handleInactivityWarning);
     socket.on('room:closed', handleRoomClosed);
@@ -357,7 +511,6 @@ export function useChessRoom() {
       socket.off('room:guest_left', handleGuestLeft);
       socket.off('room:opponent_reconnecting', handleOpponentReconnecting);
       socket.off('room:opponent_reconnected', handleOpponentReconnected);
-      socket.off('room:ai_thinking', handleAiThinking);
       socket.off('game:state', handleGameState);
       socket.off('room:inactivity_warning', handleInactivityWarning);
       socket.off('room:closed', handleRoomClosed);
@@ -484,40 +637,145 @@ export function useChessRoom() {
     }
   }, [getSocket]);
 
-  const inviteAi = useCallback((difficulty: AiDifficulty): Promise<boolean> => {
+  const inviteAi = useCallback(
+    (difficulty: AiDifficulty): Promise<boolean> => {
+      const current = activeRoomRef.current;
+      const socket = socketRef.current;
+      if (!current || current.role !== 'host' || !socket?.connected) {
+        return Promise.resolve(false);
+      }
+
+      setIsInvitingAi(true);
+      return new Promise((resolve) => {
+        socket.emit(
+          'room:invite_ai',
+          { roomId: current.roomId, difficulty },
+          (response) => {
+            setIsInvitingAi(false);
+            if (!response.ok) {
+              setSystemNotice(response.message);
+              resolve(false);
+              return;
+            }
+
+            // Precarga el Web Worker de Stockfish inmediatamente al invitar IA
+            getStockfish().warmup();
+
+            setShowInviteModal(false);
+            setActiveRoom((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    gameState: response.state,
+                  }
+                : null
+            );
+            setSystemNotice(response.state.notice ?? null);
+            resolve(true);
+          }
+        );
+      });
+    },
+    [getStockfish]
+  );
+
+  const analyzeGame = useCallback(() => {
     const current = activeRoomRef.current;
     const socket = socketRef.current;
-    if (!current || current.role !== 'host' || !socket?.connected) {
-      return Promise.resolve(false);
+    if (
+      !current ||
+      current.gameState.status !== 'finished' ||
+      !current.gameState.moves ||
+      current.gameState.moves.length === 0
+    ) {
+      return;
     }
 
-    setIsInvitingAi(true);
-    return new Promise((resolve) => {
-      socket.emit(
-        'room:invite_ai',
-        { roomId: current.roomId, difficulty },
-        (response) => {
-          setIsInvitingAi(false);
-          if (!response.ok) {
-            setSystemNotice(response.message);
-            resolve(false);
-            return;
-          }
+    setShowAnalysisModal(true);
 
-          setShowInviteModal(false);
-          setActiveRoom((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  gameState: response.state,
-                }
-              : null
-          );
-          setSystemNotice(response.state.notice ?? null);
-          resolve(true);
-        }
-      );
+    if (analysisResult) {
+      return;
+    }
+
+    if (analysisAbortRef.current) {
+      analysisAbortRef.current.abort();
+    }
+
+    const controller = new AbortController();
+    analysisAbortRef.current = controller;
+    setAnalysisError(null);
+    setAnalysisUsedFallback(false);
+    setAnalysisProgress({
+      stage: 'stockfish',
+      completed: 0,
+      total: current.gameState.moves.length + 1,
     });
+
+    const engine = getStockfish();
+    void engine
+      .analyzeGameMoves(
+        current.gameState.moves,
+        current.color,
+        (completed, total) => {
+          if (controller.signal.aborted) return;
+          setAnalysisProgress({ stage: 'stockfish', completed, total });
+        },
+        controller.signal
+      )
+      .then((criticalMoments) => {
+        if (controller.signal.aborted) return;
+
+        if (!socket?.connected) {
+          setAnalysisProgress(null);
+          setAnalysisError('Sin conexión con el servidor para generar el diagnóstico.');
+          return;
+        }
+
+        setAnalysisProgress({ stage: 'gemini', completed: 1, total: 1 });
+
+        socket.emit(
+          'game:analyze',
+          {
+            roomId: current.roomId,
+            criticalMoments,
+          },
+          (response) => {
+            if (controller.signal.aborted) return;
+            setAnalysisProgress(null);
+
+            if (!response.ok) {
+              setAnalysisError(response.message);
+              return;
+            }
+
+            setAnalysisResult(response.analysis);
+            setAnalysisUsedFallback(response.usedFallback);
+          }
+        );
+      })
+      .catch((error: unknown) => {
+        if (error instanceof Error && error.name === 'AbortError') return;
+        setAnalysisProgress(null);
+        setAnalysisError(
+          error instanceof Error
+            ? error.message
+            : 'No se pudo analizar la partida con Stockfish.'
+        );
+      })
+      .finally(() => {
+        if (analysisAbortRef.current === controller) {
+          analysisAbortRef.current = null;
+        }
+      });
+  }, [analysisResult, getStockfish]);
+
+  const closeAnalysisModal = useCallback(() => {
+    if (analysisAbortRef.current) {
+      analysisAbortRef.current.abort();
+      analysisAbortRef.current = null;
+    }
+    setAnalysisProgress(null);
+    setShowAnalysisModal(false);
   }, []);
 
   const makeMove = useCallback(
@@ -543,18 +801,22 @@ export function useChessRoom() {
     const socket = socketRef.current;
     if (!current || current.role !== 'host') return;
 
+    stopStockfishTasks(false);
+
     if (socket?.connected) {
       socket.emit('game:end', { roomId: current.roomId });
     } else {
       sendBeaconExit(current.roomId, current.reconnectToken);
       redirectToHome('La partida ha finalizado.');
     }
-  }, [redirectToHome]);
+  }, [redirectToHome, stopStockfishTasks]);
 
   const leaveGame = useCallback(() => {
     const current = activeRoomRef.current;
     const socket = socketRef.current;
     if (!current || current.role !== 'guest') return;
+
+    stopStockfishTasks(false);
 
     if (socket?.connected) {
       socket.emit('room:leave', { roomId: current.roomId }, () => {
@@ -566,7 +828,7 @@ export function useChessRoom() {
       sendBeaconExit(current.roomId, current.reconnectToken);
       redirectToHome('Has salido de la partida.');
     }
-  }, [redirectToHome]);
+  }, [redirectToHome, stopStockfishTasks]);
 
   return {
     activeRoom,
@@ -578,10 +840,17 @@ export function useChessRoom() {
     systemNotice,
     inactivitySecondsLeft,
     showInviteModal,
+    showAnalysisModal,
+    analysisProgress,
+    analysisResult,
+    analysisUsedFallback,
+    analysisError,
     openInviteModal: () => setShowInviteModal(true),
     closeInviteModal: () => setShowInviteModal(false),
     createRoom,
     inviteAi,
+    analyzeGame,
+    closeAnalysisModal,
     makeMove,
     endGame,
     leaveGame,

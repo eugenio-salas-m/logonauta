@@ -49,12 +49,6 @@ interface GeminiApiResponse {
   }>;
 }
 
-const VALID_SEVERITIES = new Set<MistakeSeverity>([
-  'inaccuracy',
-  'mistake',
-  'blunder',
-]);
-
 const SEVERITY_LABELS: Record<MistakeSeverity, string> = {
   inaccuracy: 'Imprecisión',
   mistake: 'Error',
@@ -151,6 +145,7 @@ function buildLocalFallbackAnalysis(
 
   const keyMistakes: GameAnalysisMistake[] = request.criticalMoments.map(
     (moment) => ({
+      ply: moment.ply,
       moveNumber: moment.moveNumber,
       playedMove: moment.playedMove,
       pieceName: moment.pieceName,
@@ -207,73 +202,72 @@ function parseGeminiAnalysis(
       : [];
 
     const keyMistakes: GameAnalysisMistake[] = [];
-    for (let idx = 0; idx < rawMistakes.length; idx += 1) {
-      const item = rawMistakes[idx];
-      if (!item || typeof item !== 'object') continue;
-      const obj = item as Record<string, unknown>;
+    const seenPlies = new Set<number>();
 
-      const moveNumber =
-        typeof obj.moveNumber === 'number' && Number.isFinite(obj.moveNumber)
-          ? Math.max(1, Math.round(obj.moveNumber))
-          : (criticalMoments[idx]?.moveNumber ?? 1);
+    if (criticalMoments.length > 0) {
+      for (let idx = 0; idx < rawMistakes.length; idx += 1) {
+        const item = rawMistakes[idx];
+        if (!item || typeof item !== 'object') continue;
+        const obj = item as Record<string, unknown>;
 
-      const matchedSource =
-        criticalMoments.find((m) => m.moveNumber === moveNumber) ??
-        criticalMoments[idx];
+        const rawPly =
+          typeof obj.ply === 'number' && Number.isFinite(obj.ply)
+            ? Math.max(1, Math.round(obj.ply))
+            : undefined;
 
-      const playedMove =
-        matchedSource?.playedMove ??
-        (typeof obj.playedMove === 'string' ? obj.playedMove.trim() : '');
-      const pieceName =
-        matchedSource?.pieceName ??
-        (typeof obj.pieceName === 'string' ? obj.pieceName.trim() : 'Pieza');
-      const from =
-        matchedSource?.from ??
-        (typeof obj.from === 'string' ? obj.from.trim() : '');
-      const to =
-        matchedSource?.to ??
-        (typeof obj.to === 'string' ? obj.to.trim() : '');
-      const bestMove =
-        matchedSource?.bestMove ??
-        (typeof obj.bestMove === 'string' ? obj.bestMove.trim() : '');
-      const bestPieceName =
-        matchedSource?.bestPieceName ??
-        (typeof obj.bestPieceName === 'string'
-          ? obj.bestPieceName.trim()
-          : 'Pieza');
-      const bestFrom =
-        matchedSource?.bestFrom ??
-        (typeof obj.bestFrom === 'string' ? obj.bestFrom.trim() : '');
-      const bestTo =
-        matchedSource?.bestTo ??
-        (typeof obj.bestTo === 'string' ? obj.bestTo.trim() : '');
+        const moveNumber =
+          typeof obj.moveNumber === 'number' && Number.isFinite(obj.moveNumber)
+            ? Math.max(1, Math.round(obj.moveNumber))
+            : (criticalMoments[idx]?.moveNumber ?? 1);
 
-      const risk = typeof obj.risk === 'string' ? obj.risk.trim() : '';
-      const betterOption =
-        typeof obj.betterOption === 'string' ? obj.betterOption.trim() : '';
+        const rawFrom = typeof obj.from === 'string' ? obj.from.trim() : '';
+        const rawTo = typeof obj.to === 'string' ? obj.to.trim() : '';
 
-      const severity: MistakeSeverity =
-        matchedSource?.severity ??
-        (typeof obj.severity === 'string' &&
-        VALID_SEVERITIES.has(obj.severity as MistakeSeverity)
-          ? (obj.severity as MistakeSeverity)
-          : 'mistake');
+        const matchedSource =
+          (rawPly !== undefined
+            ? criticalMoments.find((m) => m.ply === rawPly)
+            : undefined) ??
+          (rawFrom && rawTo
+            ? criticalMoments.find(
+                (m) =>
+                  m.moveNumber === moveNumber &&
+                  m.from === rawFrom &&
+                  m.to === rawTo
+              )
+            : undefined) ??
+          criticalMoments.find(
+            (m) => m.moveNumber === moveNumber && !seenPlies.has(m.ply)
+          ) ??
+          (criticalMoments[idx] && !seenPlies.has(criticalMoments[idx].ply)
+            ? criticalMoments[idx]
+            : undefined);
 
-      if (playedMove && bestMove && risk && betterOption) {
-        keyMistakes.push({
-          moveNumber,
-          playedMove,
-          pieceName,
-          from,
-          to,
-          bestMove,
-          bestPieceName,
-          bestFrom,
-          bestTo,
-          severity,
-          risk,
-          betterOption,
-        });
+        if (!matchedSource || seenPlies.has(matchedSource.ply)) {
+          continue;
+        }
+        seenPlies.add(matchedSource.ply);
+
+        const risk = typeof obj.risk === 'string' ? obj.risk.trim() : '';
+        const betterOption =
+          typeof obj.betterOption === 'string' ? obj.betterOption.trim() : '';
+
+        if (risk && betterOption) {
+          keyMistakes.push({
+            ply: matchedSource.ply,
+            moveNumber: matchedSource.moveNumber,
+            playedMove: matchedSource.playedMove,
+            pieceName: matchedSource.pieceName,
+            from: matchedSource.from,
+            to: matchedSource.to,
+            bestMove: matchedSource.bestMove,
+            bestPieceName: matchedSource.bestPieceName,
+            bestFrom: matchedSource.bestFrom,
+            bestTo: matchedSource.bestTo,
+            severity: matchedSource.severity,
+            risk,
+            betterOption,
+          });
+        }
       }
     }
 
@@ -310,8 +304,14 @@ export class GeminiGameAnalyzer {
 
   async analyzeGame(request: GameAnalyzeRequest): Promise<GameAnalyzeOutcome> {
     const startedAt = Date.now();
+    const scopedRequest: GameAnalyzeRequest = {
+      ...request,
+      criticalMoments: request.criticalMoments.filter(
+        (moment) => moment.color === request.playerColor
+      ),
+    };
 
-    if (request.signal.aborted) {
+    if (scopedRequest.signal.aborted) {
       throw createAbortError();
     }
 
@@ -320,10 +320,10 @@ export class GeminiGameAnalyzer {
       logger.warning(
         'GAME_ANALYZE_FALLBACK',
         'GEMINI_API_KEY no configurada; devolviendo diagnóstico técnico local',
-        { roomId: request.roomId, reason: 'not_configured', latencyMs }
+        { roomId: scopedRequest.roomId, reason: 'not_configured', latencyMs }
       );
       return {
-        analysis: buildLocalFallbackAnalysis(request),
+        analysis: buildLocalFallbackAnalysis(scopedRequest),
         usedFallback: true,
         fallbackReason: 'not_configured',
         latencyMs,
@@ -336,7 +336,9 @@ export class GeminiGameAnalyzer {
     const onCallerAbort = () => {
       requestController.abort();
     };
-    request.signal.addEventListener('abort', onCallerAbort, { once: true });
+    scopedRequest.signal.addEventListener('abort', onCallerAbort, {
+      once: true,
+    });
 
     const timeoutHandle = setTimeout(() => {
       timedOut = true;
@@ -344,31 +346,38 @@ export class GeminiGameAnalyzer {
     }, this.timeoutMs);
 
     try {
-      const sideLabel = request.playerColor === 'w' ? 'Blancas' : 'Negras';
+      const sideLabel =
+        scopedRequest.playerColor === 'w' ? 'Blancas' : 'Negras';
+      const opponentSideLabel =
+        scopedRequest.playerColor === 'w' ? 'Negras' : 'Blancas';
       const opponentLabel =
-        request.opponentType === 'ai'
-          ? `Stockfish (${request.aiDifficulty ?? 'medium'})`
+        scopedRequest.opponentType === 'ai'
+          ? `Stockfish (${scopedRequest.aiDifficulty ?? 'medium'})`
           : 'Jugador humano';
 
       const momentsBlock =
-        request.criticalMoments.length > 0
-          ? request.criticalMoments
+        scopedRequest.criticalMoments.length > 0
+          ? scopedRequest.criticalMoments
               .map(
                 (m, idx) =>
-                  `${idx + 1}. Jugada ${m.moveNumber} (${m.color === 'w' ? 'Blancas' : 'Negras'}): movió ${m.pieceName} desde ${m.from} hacia ${m.to} (SAN: ${m.playedMove}). Mejor alternativa según Stockfish: ${m.bestPieceName} desde ${m.bestFrom} hacia ${m.bestTo} (SAN: ${m.bestMove}). Severidad: ${m.severity}, pérdida: ${m.cpLoss} cp (evaluación ${m.evalBefore} -> ${m.evalAfter}).`
+                  `${idx + 1}. Jugada ${m.moveNumber} (solo ${sideLabel}): movió ${m.pieceName} desde ${m.from} hacia ${m.to} (SAN: ${m.playedMove}). Mejor alternativa según Stockfish: ${m.bestPieceName} desde ${m.bestFrom} hacia ${m.bestTo} (SAN: ${m.bestMove}). Severidad: ${m.severity}, pérdida: ${m.cpLoss} cp (evaluación ${m.evalBefore} -> ${m.evalAfter}).`
               )
               .join('\n')
-          : 'Stockfish no detectó caídas tácticas mayores a 50 centipeones.';
+          : `Stockfish no detectó errores tácticos mayores a 50 centipeones en las jugadas de ${sideLabel}.`;
 
       const userPrompt = [
-        `Jugador analizado: ${sideLabel} (contra ${opponentLabel}).`,
-        `Resultado: ${formatResultText(request.result)}.`,
-        `Secuencia completa de jugadas (${request.moves.length} medias jugadas): ${formatCompactMoves(request.moves)}`,
-        'Momentos críticos detectados por Stockfish:',
+        `Jugador analizado (perspectiva EXCLUSIVA): ${sideLabel} (contra ${opponentLabel} con ${opponentSideLabel}).`,
+        `Resultado: ${formatResultText(scopedRequest.result)}.`,
+        `Secuencia completa de la partida como contexto (${scopedRequest.moves.length} medias jugadas): ${formatCompactMoves(scopedRequest.moves)}`,
+        `Momentos críticos EXCLUSIVOS de ${sideLabel} detectados por Stockfish:`,
         momentsBlock,
-        'Instrucciones de redacción:',
+        'Instrucciones estrictas de alcance y redacción:',
+        `- TODO el diagnóstico ("summary", "weaknesses" y "keyMistakes") debe enfocarse ÚNICAMENTE en el desempeño y las jugadas realizadas por ${sideLabel}. Nunca incluyas ni evalúes errores cometidos por ${opponentSideLabel} en "keyMistakes" ni en "weaknesses".`,
+        `- Si no hay momentos críticos listados para ${sideLabel}, devuelve "keyMistakes": [] y enfoca "summary" y "weaknesses" exclusivamente en cómo jugó ${sideLabel}.`,
         '- Escribe todo en español claro, natural y cotidiano, evitando jerga críptica y sin depender de notación SAN (nombra siempre las piezas en español y sus casillas, por ejemplo: "Caballo desde g1 hacia f3").',
-        '- En cada elemento de keyMistakes:',
+        '- En cada elemento de keyMistakes (uno por cada momento crítico de ' +
+          sideLabel +
+          '):',
         '  * "risk": explica en 1-2 frases claras qué provocó mover esa pieza (por ejemplo: dejó una pieza indefensa, debilitó el rey, perdió material o permitió una táctica rival).',
         '  * "betterOption": explica en 1-2 frases simples por qué era mejor mover la pieza recomendada desde su casilla origen hacia su casilla destino.',
       ].join('\n\n');
@@ -444,7 +453,7 @@ export class GeminiGameAnalyzer {
           systemInstruction: {
             parts: [
               {
-                text: 'Eres un entrenador de ajedrez cercano, claro y pedagógico que responde exclusivamente en español cotidiano y en JSON válido. Nunca uses jerga críptica ni dependas de notación algebraica SAN: indica siempre qué pieza se movió, desde qué casilla y hacia qué casilla (ej. "Caballo desde g1 hacia f3"), cuál fue el riesgo o error concreto (pieza colgada, debilitamiento del rey, pérdida de material o táctica rival) y qué alternativa era mejor en lenguaje simple. Basa tus explicaciones estrictamente en los datos reales de Stockfish sin inventar jugadas.',
+                text: 'Eres un entrenador de ajedrez cercano, claro y pedagógico que responde exclusivamente en español cotidiano y en JSON válido. El diagnóstico (summary, weaknesses y keyMistakes) es EXCLUSIVAMENTE sobre las jugadas propias del jugador indicado (Blancas o Negras); jamás incluyas ni critiques jugadas del rival en weaknesses o keyMistakes. Nunca uses jerga críptica ni dependas de notación algebraica SAN: indica siempre qué pieza se movió, desde qué casilla y hacia qué casilla (ej. "Caballo desde g1 hacia f3"), cuál fue el riesgo o error concreto (pieza colgada, debilitamiento del rey, pérdida de material o táctica rival) y qué alternativa era mejor en lenguaje simple. Basa tus explicaciones estrictamente en los datos reales de Stockfish sin inventar jugadas.',
               },
             ],
           },
@@ -460,13 +469,13 @@ export class GeminiGameAnalyzer {
       });
 
       if (!response.ok) {
-        return this.fallbackOutcome(request, 'api_error', startedAt);
+        return this.fallbackOutcome(scopedRequest, 'api_error', startedAt);
       }
 
       const data = (await response.json()) as GeminiApiResponse;
-      const analysis = parseGeminiAnalysis(data, request.criticalMoments);
+      const analysis = parseGeminiAnalysis(data, scopedRequest.criticalMoments);
       if (!analysis) {
-        return this.fallbackOutcome(request, 'invalid_json', startedAt);
+        return this.fallbackOutcome(scopedRequest, 'invalid_json', startedAt);
       }
 
       return {
@@ -475,17 +484,17 @@ export class GeminiGameAnalyzer {
         latencyMs: Date.now() - startedAt,
       };
     } catch {
-      if (request.signal.aborted) {
+      if (scopedRequest.signal.aborted) {
         throw createAbortError();
       }
       return this.fallbackOutcome(
-        request,
+        scopedRequest,
         timedOut ? 'timeout' : 'api_error',
         startedAt
       );
     } finally {
       clearTimeout(timeoutHandle);
-      request.signal.removeEventListener('abort', onCallerAbort);
+      scopedRequest.signal.removeEventListener('abort', onCallerAbort);
     }
   }
 

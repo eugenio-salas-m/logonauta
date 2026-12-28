@@ -343,6 +343,8 @@ export function GameScreen({
 
       <AnalysisModal
         isOpen={showAnalysisModal}
+        moves={gameState.moves ?? []}
+        playerColor={color}
         progress={analysisProgress}
         result={analysisResult}
         usedFallback={analysisUsedFallback}

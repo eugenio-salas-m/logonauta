@@ -55,7 +55,7 @@ interface Room {
   closeTimer: NodeJS.Timeout | null;
   hostDisconnectTimer: NodeJS.Timeout | null;
   guestDisconnectTimer: NodeJS.Timeout | null;
-  analysisAbortController: AbortController | null;
+  analysisAbortControllers: Partial<Record<PieceColor, AbortController>>;
   cachedAnalysis: Partial<Record<PieceColor, CachedAnalysisEntry>>;
 }
 
@@ -238,7 +238,7 @@ export class RoomManager {
       closeTimer: null,
       hostDisconnectTimer: null,
       guestDisconnectTimer: null,
-      analysisAbortController: null,
+      analysisAbortControllers: {},
       cachedAnalysis: {},
     };
 
@@ -609,6 +609,12 @@ export class RoomManager {
     return this.applyValidatedMove(room, 'b', payload);
   }
 
+  getSocketColorInRoom(socketId: string, roomId: string): PieceColor | null {
+    const room = this.rooms.get(roomId);
+    if (!room) return null;
+    return this.getPlayerColor(room, socketId);
+  }
+
   async analyzeGame(
     socketId: string,
     roomId: string,
@@ -649,7 +655,7 @@ export class RoomManager {
       };
     }
 
-    if (room.analysisAbortController) {
+    if (room.analysisAbortControllers[playerColor]) {
       return {
         ok: false,
         code: 'ANALYSIS_IN_PROGRESS',
@@ -675,15 +681,21 @@ export class RoomManager {
       };
     }
 
+    const ownCriticalMoments = criticalMoments.filter((moment) => {
+      if (moment.color !== playerColor) return false;
+      const recorded = room.moves.find((move) => move.ply === moment.ply);
+      return !recorded || recorded.color === playerColor;
+    });
+
     const controller = new AbortController();
-    room.analysisAbortController = controller;
+    room.analysisAbortControllers[playerColor] = controller;
     this.activeAnalysesCount += 1;
 
     logger.info('GAME_ANALYZE_STARTED', 'Iniciando análisis post-partida', {
       roomId,
       playerColor,
       totalMoves: room.moves.length,
-      criticalMomentsCount: criticalMoments.length,
+      criticalMomentsCount: ownCriticalMoments.length,
       model: this.analyzer.getModelName(),
     });
 
@@ -695,7 +707,7 @@ export class RoomManager {
         aiDifficulty: room.aiDifficulty,
         result: room.result,
         moves: room.moves,
-        criticalMoments,
+        criticalMoments: ownCriticalMoments,
         signal: controller.signal,
       });
 
@@ -745,8 +757,8 @@ export class RoomManager {
       };
     } finally {
       this.activeAnalysesCount = Math.max(0, this.activeAnalysesCount - 1);
-      if (room.analysisAbortController === controller) {
-        room.analysisAbortController = null;
+      if (room.analysisAbortControllers[playerColor] === controller) {
+        delete room.analysisAbortControllers[playerColor];
       }
     }
   }
@@ -1192,10 +1204,10 @@ export class RoomManager {
       clearTimeout(room.guestDisconnectTimer);
       room.guestDisconnectTimer = null;
     }
-    if (room.analysisAbortController) {
-      room.analysisAbortController.abort();
-      room.analysisAbortController = null;
+    for (const controller of Object.values(room.analysisAbortControllers)) {
+      controller?.abort();
     }
+    room.analysisAbortControllers = {};
   }
 
   private destroyRoom(room: Room, reason: RoomCloseReason): void {

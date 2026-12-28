@@ -15,13 +15,23 @@ import type {
 import { ChessPieceSvg } from './ChessPieceSvg';
 import { PromotionModal } from './PromotionModal';
 
+export interface ChessBoardReplaySpec {
+  fenBefore: string;
+  fenAfter: string;
+  move: LastMoveInfo;
+  triggerKey: number;
+}
+
 interface ChessBoardProps {
   fen: string;
-  moveSeq: number;
+  moveSeq?: number;
   lastMove?: LastMoveInfo;
   playerColor: PieceColor;
-  canMove: boolean;
-  onMove: (from: string, to: string, promotion?: PromotionPiece) => void;
+  canMove?: boolean;
+  interactive?: boolean;
+  replay?: ChessBoardReplaySpec | null;
+  className?: string;
+  onMove?: (from: string, to: string, promotion?: PromotionPiece) => void;
 }
 
 interface PieceInfo {
@@ -137,10 +147,13 @@ function squareToGridCoords(
 
 export function ChessBoard({
   fen,
-  moveSeq,
+  moveSeq = 0,
   lastMove,
   playerColor,
-  canMove,
+  canMove = false,
+  interactive = true,
+  replay = null,
+  className = 'max-w-[min(88vw,560px)]',
   onMove,
 }: ChessBoardProps) {
   const boardRef = useRef<HTMLDivElement | null>(null);
@@ -156,6 +169,7 @@ export function ChessBoard({
   const animCleanupRef = useRef<(() => void) | null>(null);
 
   lastMoveRef.current = lastMove;
+  const isInteractive = interactive && Boolean(canMove) && Boolean(onMove);
 
   const [selectedSquare, setSelectedSquare] = useState<string | null>(null);
   const [ghostPiece, setGhostPiece] = useState<GhostPieceState | null>(null);
@@ -172,9 +186,9 @@ export function ChessBoard({
     setGhostPiece(null);
     setSelectedSquare(null);
     setPendingPromotion(null);
-  }, [fen, canMove]);
+  }, [fen, isInteractive]);
 
-  const runOpponentAnimation = useCallback(
+  const runMoveAnimation = useCallback(
     (prevFen: string, nextFen: string, move: LastMoveInfo) => {
       if (animCleanupRef.current) {
         animCleanupRef.current();
@@ -233,7 +247,10 @@ export function ChessBoard({
     []
   );
 
+  // Modo interactivo (partida en vivo): anima únicamente jugadas del oponente
   useEffect(() => {
+    if (!interactive) return;
+
     const prevFen = prevFenRef.current;
     const prevSeq = lastSeenSeqRef.current;
 
@@ -280,16 +297,40 @@ export function ChessBoard({
     }
 
     pendingAnimRef.current = null;
-    runOpponentAnimation(prevFen, fen, currentLastMove);
-  }, [fen, moveSeq, playerColor, runOpponentAnimation]);
+    runMoveAnimation(prevFen, fen, currentLastMove);
+  }, [interactive, fen, moveSeq, playerColor, runMoveAnimation]);
+
+  // Modo solo lectura (repetición en análisis post-partida): anima bajo demanda
+  useEffect(() => {
+    if (interactive) return;
+
+    if (!replay) {
+      if (animCleanupRef.current) {
+        animCleanupRef.current();
+        animCleanupRef.current = null;
+      }
+      setAnimState(null);
+      return;
+    }
+
+    runMoveAnimation(replay.fenBefore, replay.fenAfter, replay.move);
+  }, [
+    interactive,
+    replay?.triggerKey,
+    replay?.fenBefore,
+    replay?.fenAfter,
+    replay?.move.from,
+    replay?.move.to,
+    runMoveAnimation,
+  ]);
 
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (document.visibilityState !== 'visible') return;
+      if (!interactive || document.visibilityState !== 'visible') return;
       const pending = pendingAnimRef.current;
       if (!pending) return;
       pendingAnimRef.current = null;
-      runOpponentAnimation(pending.prevFen, pending.nextFen, pending.move);
+      runMoveAnimation(pending.prevFen, pending.nextFen, pending.move);
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -300,12 +341,13 @@ export function ChessBoard({
         animCleanupRef.current = null;
       }
     };
-  }, [runOpponentAnimation]);
+  }, [interactive, runMoveAnimation]);
 
+  const baseFen = !interactive && replay ? replay.fenAfter : fen;
   const renderedFen =
     animState && (animState.phase === 'highlight' || animState.phase === 'slide')
       ? animState.prevFen
-      : fen;
+      : baseFen;
 
   const { squares, pieceMap } = useMemo(() => {
     const chess = new Chess(renderedFen);
@@ -339,7 +381,7 @@ export function ChessBoard({
   }, [renderedFen, playerColor]);
 
   function attemptMove(from: string, to: string) {
-    if (!canMove || from === to) {
+    if (!isInteractive || !onMove || from === to) {
       setSelectedSquare(null);
       return;
     }
@@ -361,7 +403,7 @@ export function ChessBoard({
   }
 
   function handleSquareTap(square: string) {
-    if (!canMove) return;
+    if (!isInteractive) return;
 
     const clickedPiece = pieceMap.get(square) ?? null;
 
@@ -398,7 +440,7 @@ export function ChessBoard({
   }
 
   function handleBoardPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!canMove) return;
+    if (!isInteractive) return;
     if (animState && animState.phase !== 'settle') return;
     if (animState && animState.phase === 'settle') {
       setAnimState(null);
@@ -443,6 +485,7 @@ export function ChessBoard({
   }
 
   function handleBoardPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!isInteractive) return;
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
 
@@ -467,6 +510,7 @@ export function ChessBoard({
   }
 
   function handleBoardPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!isInteractive) return;
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
 
@@ -497,6 +541,7 @@ export function ChessBoard({
   }
 
   function handleBoardPointerCancel(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!isInteractive) return;
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
 
@@ -525,18 +570,25 @@ export function ChessBoard({
     <>
       <div
         ref={boardRef}
-        onPointerDown={handleBoardPointerDown}
-        onPointerMove={handleBoardPointerMove}
-        onPointerUp={handleBoardPointerUp}
-        onPointerCancel={handleBoardPointerCancel}
-        className="relative grid aspect-square w-full max-w-[min(88vw,560px)] touch-none select-none grid-cols-8 grid-rows-8 overflow-hidden rounded-xl border border-zinc-800 shadow-2xl"
+        onPointerDown={isInteractive ? handleBoardPointerDown : undefined}
+        onPointerMove={isInteractive ? handleBoardPointerMove : undefined}
+        onPointerUp={isInteractive ? handleBoardPointerUp : undefined}
+        onPointerCancel={isInteractive ? handleBoardPointerCancel : undefined}
+        className={`relative grid aspect-square w-full select-none grid-cols-8 grid-rows-8 overflow-hidden rounded-xl border border-zinc-800 shadow-2xl ${
+          isInteractive ? 'touch-none' : ''
+        } ${className}`}
         role="grid"
-        aria-label="Tablero de ajedrez"
+        aria-label={
+          interactive
+            ? 'Tablero de ajedrez'
+            : 'Vista previa de jugada en el tablero'
+        }
       >
         {squares.map(({ square, fileIndex, rankIndex, piece }) => {
           const isLightSquare = (fileIndex + rankIndex) % 2 === 0;
-          const isSelected = selectedSquare === square;
-          const isDraggingOrigin = ghostPiece?.fromSquare === square;
+          const isSelected = isInteractive && selectedSquare === square;
+          const isDraggingOrigin =
+            isInteractive && ghostPiece?.fromSquare === square;
           const isAnimHighlightOrigin =
             animState?.phase === 'highlight' &&
             animState.move.from === square;
@@ -547,7 +599,7 @@ export function ChessBoard({
             (animState.move.from === square ||
               animState.move.castleRook?.from === square);
           const isMovablePiece = Boolean(
-            canMove &&
+            isInteractive &&
               (!animState || animState.phase === 'settle') &&
               piece &&
               piece.color === playerColor
@@ -640,7 +692,7 @@ export function ChessBoard({
         )}
       </div>
 
-      {ghostPiece && (
+      {isInteractive && ghostPiece && (
         <div
           aria-hidden="true"
           className="pointer-events-none fixed left-0 top-0 z-50"
@@ -658,7 +710,7 @@ export function ChessBoard({
         </div>
       )}
 
-      {pendingPromotion && (
+      {isInteractive && pendingPromotion && onMove && (
         <PromotionModal
           color={playerColor}
           onSelect={(piece) => {

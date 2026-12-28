@@ -88,6 +88,7 @@ export interface CriticalMomentInput {
 }
 
 export interface GameAnalysisMistake {
+  ply?: number;
   moveNumber: number;
   playedMove: string;
   pieceName: string;

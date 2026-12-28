@@ -425,25 +425,40 @@ export class StockfishEngine {
       await this.ensureReady();
       await this.configureSkillLevel(20, signal);
 
-      const totalSteps = moves.length + 1;
-      const evals: SearchEvaluation[] = [];
+      const neededIndexSet = new Set<number>();
+      for (let i = 0; i < moves.length; i += 1) {
+        if (moves[i].color === playerColor) {
+          neededIndexSet.add(i);
+          neededIndexSet.add(i + 1);
+        }
+      }
 
-      for (let i = 0; i < totalSteps; i += 1) {
+      const neededIndices = Array.from(neededIndexSet).sort((a, b) => a - b);
+      if (neededIndices.length === 0) {
+        return [];
+      }
+
+      const evals = new Map<number, SearchEvaluation>();
+
+      for (let step = 0; step < neededIndices.length; step += 1) {
         if (signal?.aborted) throw createAbortError();
 
+        const posIndex = neededIndices[step];
         const fen =
-          i < moves.length ? moves[i].fenBefore : moves[moves.length - 1].fenAfter;
+          posIndex < moves.length
+            ? moves[posIndex].fenBefore
+            : moves[moves.length - 1].fenAfter;
         const probe = new Chess(fen);
 
         if (probe.isCheckmate()) {
           const whiteLost = probe.turn() === 'w';
-          evals.push({
+          evals.set(posIndex, {
             bestMoveUci: null,
             whiteCp: whiteLost ? -10000 : 10000,
             mateIn: 0,
           });
         } else if (probe.isDraw() || probe.isStalemate()) {
-          evals.push({
+          evals.set(posIndex, {
             bestMoveUci: null,
             whiteCp: 0,
             mateIn: null,
@@ -458,19 +473,23 @@ export class StockfishEngine {
             },
             signal
           );
-          evals.push(evaluation);
+          evals.set(posIndex, evaluation);
         }
 
-        onProgress(i + 1, totalSteps);
+        onProgress(step + 1, neededIndices.length);
       }
 
       const ownMoments: CriticalMomentInput[] = [];
-      const opponentMoments: CriticalMomentInput[] = [];
 
       for (let i = 0; i < moves.length; i += 1) {
         const move = moves[i];
-        const before = evals[i];
-        const after = evals[i + 1];
+        if (move.color !== playerColor) {
+          continue;
+        }
+
+        const before = evals.get(i);
+        const after = evals.get(i + 1);
+        if (!before || !after) continue;
 
         if (before.bestMoveUci && move.uci === before.bestMoveUci) {
           continue;
@@ -489,7 +508,7 @@ export class StockfishEngine {
         const bestInfo = describeMoveFromUci(move.fenBefore, before.bestMoveUci);
         if (!playedInfo || !bestInfo) continue;
 
-        const moment: CriticalMomentInput = {
+        ownMoments.push({
           moveNumber: move.moveNumber,
           ply: move.ply,
           color: move.color,
@@ -505,24 +524,12 @@ export class StockfishEngine {
           severity,
           evalBefore: formatEvalLabel(before.whiteCp, before.mateIn),
           evalAfter: formatEvalLabel(after.whiteCp, after.mateIn),
-        };
-
-        if (move.color === playerColor) {
-          ownMoments.push(moment);
-        } else {
-          opponentMoments.push(moment);
-        }
+        });
       }
 
       ownMoments.sort((a, b) => b.cpLoss - a.cpLoss);
-      opponentMoments.sort((a, b) => b.cpLoss - a.cpLoss);
 
       const selected: CriticalMomentInput[] = ownMoments.slice(0, 5);
-      if (selected.length < 3 && opponentMoments.length > 0) {
-        const needed = Math.min(3 - selected.length, opponentMoments.length);
-        selected.push(...opponentMoments.slice(0, needed));
-      }
-
       selected.sort((a, b) => a.ply - b.ply);
       return selected;
     });

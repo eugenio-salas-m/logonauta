@@ -368,8 +368,18 @@ export function registerSocketHandlers(
         return;
       }
 
+      const playerColor = roomManager.getSocketColorInRoom(
+        socket.id,
+        parsed.roomId
+      );
+      const filteredMoments = playerColor
+        ? parsed.criticalMoments.filter(
+            (moment) => moment.color === playerColor
+          )
+        : parsed.criticalMoments;
+
       void roomManager
-        .analyzeGame(socket.id, parsed.roomId, parsed.criticalMoments)
+        .analyzeGame(socket.id, parsed.roomId, filteredMoments)
         .then((response) => {
           if (typeof ack === 'function') {
             ack(response);

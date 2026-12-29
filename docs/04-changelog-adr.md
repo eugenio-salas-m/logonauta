@@ -72,7 +72,7 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
 ### ADR-011: Identidad visual SVG unificada y botón principal icónico
 - **Estado:** Aceptado y vigente.
 - **Contexto:** Consolidar una marca visual coherente entre la UI React, el favicon y los iconos instalables de la PWA sin agregar dependencias ni ruido visual.
-- **Decisión:** Adoptar el isotipo SVG oficial (`#0F172A`, `#0EA5E9`, `#F97316`, `#FFFFFF`) en `client/public/favicon.svg` y en el componente reutilizable `AppLogo.tsx` (mostrado de forma discreta `24×24` en el encabezado de `GameScreen.tsx`), regenerar `icon-192.png` e `icon-512.png` desde la misma geometría vectorial para `manifest.webmanifest` / `apple-touch-icon` (con cache-busting `?v=2` en `client/index.html`), y convertir el botón principal de `HomeScreen.tsx` en el único control visible mediante el Caballo blanco de `ChessPieceSvg.tsx` (`type="n"`) con `aria-label="Jugar"` y texto oculto `sr-only`.
+- **Decisión:** Adoptar el isotipo SVG oficial (`#0F172A`, `#0EA5E9`, `#F97316`, `#FFFFFF`) en `client/public/favicon.svg`, regenerar `icon-192.png` e `icon-512.png` desde la misma geometría vectorial para `manifest.webmanifest` / `apple-touch-icon` (con cache-busting `?v=2` en `client/index.html`), y convertir el botón principal de `HomeScreen.tsx` en el único control visible mediante el Caballo blanco de `ChessPieceSvg.tsx` (`type="n"`) con `aria-label="Jugar"` y texto oculto `sr-only`. A partir de `v1.5.0`, se retira `AppLogo` del encabezado de `GameScreen.tsx` para maximizar la limpieza visual del tablero.
 - **Consecuencias:** Identidad consistente en navegador, móvil y PWA manteniendo intactas las políticas de `Cache-Control` y el minimalismo del MVP.
 
 ### ADR-012: Motor IA local con Stockfish WASM (single-threaded lite) en Web Worker
@@ -93,9 +93,29 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
 - **Decisión:** Emitir `moveSeq` y `lastMove` (incluyendo `castleRook` para enroque) desde el servidor y reproducir en `ChessBoard.tsx` una animación de ~1000 ms (250 ms resaltado origen → 500 ms desplazamiento en capa SVG flotante `translate3d` → 250 ms asentamiento y limpieza total) únicamente cuando `lastMove.color !== playerColor` en partida activa (`interactive={true}`). En `AnalysisModal.tsx`, reutilizar el mismo componente en modo solo lectura (`interactive={false}`) con prop `replay` para animar la jugada cometida y la mejor opción de Stockfish desde `moves: RecordedMove[]`.
 - **Consecuencias:** Lectura inmediata de jugadas rivales y repetición interactiva en análisis post-partida sin dependencias nuevas ni cambios de protocolo, conservando el tablero limpio tras cada asentamiento.
 
+### ADR-015: Alerta de riesgo y vista fantasma de anticipación 100% en cliente (`Agente IA + Normal`)
+- **Estado:** Aceptado y vigente.
+- **Contexto:** Permitir entrenamiento táctico activo contra Stockfish en partidas normales (detectando blunders antes de enviarlos y practicando el cálculo de la amenaza rival) sin añadir carga en Cloud Run, sin consumir cuota de Gemini ni introducir sugerencias pasivas en el tablero.
+- **Decisión:** Ejecutar `evaluateCandidateMove()` en el Web Worker local de Stockfish (`~300–500 ms`, `MultiPV = 3` en `fenAfter`) cuando el toggle **«Alerta de riesgo»** está activo (exclusivo de `Agente IA + Normal`, disponible tras la 1.ª jugada y oculto al terminar). Ante pérdida `≥ 150 cp` o mate permitido, se intercepta el envío a `game:move` y se ofrece **«Confirmar mi jugada»** o **«Adivinar respuesta del rival»** sobre una vista fantasma en `ChessBoard.tsx` (aceptando equivalencias tácticas `≤ 60 cp` de la mejor respuesta). Todo el estado es efímero en cliente con `AbortController` propio.
+- **Consecuencias:** Entrenamiento de cálculo sin distracciones ni costo de backend, manteniendo intacta la única fuente de verdad en RAM del servidor.
+
+### ADR-016: Audio sintético con Web Audio API y posiciones temáticas curadas sin base de datos
+- **Estado:** Aceptado y vigente.
+- **Contexto:** Mejorar la sensación táctil de juego mediante sonidos minimalistas de madera y permitir partidas rápidas desde posiciones temáticas (*Reto corto*) sin engordar el precaché PWA ni introducir base de datos.
+- **Decisión:**
+  - Implementar `client/src/services/chessAudio.ts` usando exclusivamente síntesis nativa de Web Audio API (**0 KB** de assets de audio en Workbox), siempre activa con desbloqueo seguro tras el primer gesto del usuario.
+  - Definir un catálogo estático curado (`client/src/data/themedPositions.ts` y `server/src/data/themedPositions.ts`) validado estrictamente en backend mediante `chess.js` al crear la sala (`room:create`).
+- **Consecuencias:** Cero impacto en caché/PWA y cero persistencia, garantizando validez legal y sincronización exacta en partidas `1 vs 1` y `Agente IA`.
+
 ---
 
 ## Changelog técnico
+
+### v1.5.0 — Configuración previa de partida, Alerta de riesgo con vista fantasma, audio Web Audio API y Reto corto
+- **Cuadro previo y visibilidad estricta (`NewGameModal.tsx`, `HomeScreen.tsx`, `GameScreen.tsx`, `room:create`):** El botón del Caballo blanco abre un cuadro limpio con dos secciones (**Tipo de oponente:** `1 vs 1` / `Agente IA` con 3 niveles; **Modo de juego:** `Normal` / `Reto corto`). En el tablero, **«Enlace»** solo aparece en `1 vs 1` (`waiting`), **«Alerta de riesgo»** solo en `Agente IA + Normal` tras la 1.ª jugada hasta finalizar la partida, y se retira `AppLogo` del encabezado del tablero.
+- **Alerta de riesgo y vista fantasma (`stockfishEngine.ts`, `ChessBoard.tsx`, `useChessRoom.ts`, `GameScreen.tsx`):** Evaluación corta local (`~300–500 ms`, `MultiPV = 3`, umbral `≥ 150 cp` o mate permitido) con confirmación **«¿Está seguro?»** (**«Confirmar mi jugada»** / **«Adivinar respuesta del rival»** en vista fantasma con tolerancia `≤ 60 cp`, descartando la jugada al acertar o confirmándola al fallar).
+- **Audio minimalista (`chessAudio.ts`, `LastMoveInfo.captured`):** Síntesis Web Audio API nativa (sin `.mp3`/`.wav`) para movimiento, captura, enroque, jaque y coronación/fin de partida, con desbloqueo en el primer gesto móvil y sincronización con el asentamiento de la animación rival.
+- **Reto corto / Posiciones temáticas (`themedPositions.ts`, `roomManager.ts`, `registerHandlers.ts`, `geminiAnalyzer.ts`):** Colección curada de posiciones iniciales temáticas disponibles en `1 vs 1` y `Agente IA`, con validación estricta en servidor vía `chess.js` y contexto en análisis post-partida.
 
 ### v1.4.3 — Aislamiento estricto por color en análisis post-partida (Humano vs. Humano)
 - **Filtro exclusivo en cliente (`stockfishEngine.ts`):** `analyzeGameMoves` evalúa solo las posiciones necesarias para `playerColor` y filtra estrictamente `move.color === playerColor`, eliminando el relleno con errores del oponente.

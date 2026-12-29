@@ -1,18 +1,28 @@
+import { useState } from 'react';
+import { unlockChessAudio } from '../services/chessAudio';
+import type { RoomCreatePayload } from '../types/socket';
 import { ChessPieceSvg } from './ChessPieceSvg';
+import { NewGameModal } from './NewGameModal';
 import { SystemNotice } from './SystemNotice';
 
 interface HomeScreenProps {
   isConnecting: boolean;
   systemNotice: string | null;
-  onPlay: () => void;
+  onCreateRoom: (options: RoomCreatePayload) => void;
 }
 
 export function HomeScreen({
   isConnecting,
   systemNotice,
-  onPlay,
+  onCreateRoom,
 }: HomeScreenProps) {
+  const [showNewGameModal, setShowNewGameModal] = useState(false);
   const actionLabel = isConnecting ? 'Conectando...' : 'Jugar';
+
+  function handleOpenSetup() {
+    unlockChessAudio();
+    setShowNewGameModal(true);
+  }
 
   return (
     <main className="flex min-h-full flex-col items-center justify-center px-4 py-8">
@@ -21,7 +31,7 @@ export function HomeScreen({
 
         <button
           type="button"
-          onClick={onPlay}
+          onClick={handleOpenSetup}
           disabled={isConnecting}
           aria-label={actionLabel}
           title={actionLabel}
@@ -37,6 +47,14 @@ export function HomeScreen({
           <span className="sr-only">{actionLabel}</span>
         </button>
       </div>
+
+      {showNewGameModal && (
+        <NewGameModal
+          isConnecting={isConnecting}
+          onStart={(options) => onCreateRoom(options)}
+          onClose={() => setShowNewGameModal(false)}
+        />
+      )}
     </main>
   );
 }

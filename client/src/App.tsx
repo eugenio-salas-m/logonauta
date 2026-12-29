@@ -9,7 +9,9 @@ export function App() {
     isReconnecting,
     isOpponentReconnecting,
     isAiThinking,
-    isInvitingAi,
+    riskAlertEnabled,
+    isEvaluatingRisk,
+    riskPrompt,
     systemNotice,
     inactivitySecondsLeft,
     showInviteModal,
@@ -21,7 +23,10 @@ export function App() {
     openInviteModal,
     closeInviteModal,
     createRoom,
-    inviteAi,
+    toggleRiskAlert,
+    confirmRiskyMove,
+    startGuessReply,
+    submitReplyGuess,
     analyzeGame,
     closeAnalysisModal,
     makeMove,
@@ -34,7 +39,7 @@ export function App() {
       <HomeScreen
         isConnecting={isConnecting}
         systemNotice={systemNotice}
-        onPlay={() => void createRoom()}
+        onCreateRoom={(options) => void createRoom(options)}
       />
     );
   }
@@ -50,7 +55,9 @@ export function App() {
       isReconnecting={isReconnecting}
       isOpponentReconnecting={isOpponentReconnecting}
       isAiThinking={isAiThinking}
-      isInvitingAi={isInvitingAi}
+      riskAlertEnabled={riskAlertEnabled}
+      isEvaluatingRisk={isEvaluatingRisk}
+      riskPrompt={riskPrompt}
       showInviteModal={showInviteModal}
       showAnalysisModal={showAnalysisModal}
       analysisProgress={analysisProgress}
@@ -59,7 +66,10 @@ export function App() {
       analysisError={analysisError}
       onOpenInviteModal={openInviteModal}
       onCloseInviteModal={closeInviteModal}
-      onInviteAi={inviteAi}
+      onToggleRiskAlert={toggleRiskAlert}
+      onConfirmRiskyMove={confirmRiskyMove}
+      onStartGuessReply={startGuessReply}
+      onSubmitReplyGuess={submitReplyGuess}
       onAnalyzeGame={analyzeGame}
       onCloseAnalysisModal={closeAnalysisModal}
       onMove={makeMove}

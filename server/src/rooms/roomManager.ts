@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import { Chess } from 'chess.js';
 import type { GeminiGameAnalyzer } from '../ai/geminiAnalyzer.js';
+import { resolveShortChallengePosition } from '../data/themedPositions.js';
 import type {
   AiDifficulty,
   CriticalMomentInput,
   GameAnalysisResult,
   GameAnalyzeResponse,
+  GameMode,
   GameMovePayload,
   GameMoveResponse,
   GameResult,
@@ -19,6 +21,7 @@ import type {
   RecordedMove,
   RoomClosedPayload,
   RoomCloseReason,
+  RoomCreatePayload,
   RoomCreateResponse,
   RoomInviteAiResponse,
   RoomJoinResponse,
@@ -42,6 +45,9 @@ interface Room {
   guestToken: string | null;
   opponentType: OpponentType;
   aiDifficulty?: AiDifficulty;
+  gameMode: GameMode;
+  positionId?: string;
+  positionTitle?: string;
   chess: Chess;
   moves: RecordedMove[];
   moveSeq: number;
@@ -186,10 +192,43 @@ export class RoomManager {
     return Array.from(this.rooms.keys());
   }
 
-  createRoom(hostSocketId: string): {
+  createRoom(
+    hostSocketId: string,
+    options?: RoomCreatePayload
+  ): {
     response: RoomCreateResponse;
     previousDisconnect?: DisconnectOutcome;
   } {
+    const opponentType: OpponentType =
+      options?.opponentType === 'ai' ? 'ai' : 'human';
+    const aiDifficulty: AiDifficulty | undefined =
+      opponentType === 'ai' ? (options?.aiDifficulty ?? 'medium') : undefined;
+    const gameMode: GameMode =
+      options?.gameMode === 'short_challenge' ? 'short_challenge' : 'normal';
+
+    let initialFen: string | undefined;
+    let positionId: string | undefined;
+    let positionTitle: string | undefined;
+
+    if (gameMode === 'short_challenge') {
+      const resolved = resolveShortChallengePosition(
+        options?.positionId,
+        options?.initialFen
+      );
+      if (!resolved) {
+        return {
+          response: {
+            ok: false,
+            code: 'INVALID_PAYLOAD',
+            message: 'La posición temática seleccionada no es válida.',
+          },
+        };
+      }
+      initialFen = resolved.fen;
+      positionId = resolved.positionId;
+      positionTitle = resolved.positionTitle;
+    }
+
     const alreadyInRoom = this.socketToRoom.has(hostSocketId);
     if (!alreadyInRoom && this.rooms.size >= this.maxActiveRooms) {
       logger.warning(
@@ -226,11 +265,15 @@ export class RoomManager {
       guestSocketId: null,
       hostToken,
       guestToken: null,
-      opponentType: 'human',
-      chess: new Chess(),
+      opponentType,
+      aiDifficulty,
+      gameMode,
+      positionId,
+      positionTitle,
+      chess: initialFen ? new Chess(initialFen) : new Chess(),
       moves: [],
       moveSeq: 0,
-      status: 'waiting',
+      status: opponentType === 'ai' ? 'playing' : 'waiting',
       createdAt: now,
       lastActivityAt: now,
       inactivityClosesAt: null,
@@ -248,8 +291,21 @@ export class RoomManager {
 
     logger.info('ROOM_CREATED', 'Sala creada en memoria', {
       roomId,
+      opponentType,
+      aiDifficulty,
+      gameMode,
+      positionId,
       activeRooms: this.rooms.size,
     });
+
+    const initialNotice =
+      opponentType === 'ai'
+        ? positionTitle
+          ? `Reto corto contra IA (${DIFFICULTY_LABELS[aiDifficulty ?? 'medium']}): ${positionTitle}. Mueven las blancas.`
+          : `Partida iniciada contra IA (${DIFFICULTY_LABELS[aiDifficulty ?? 'medium']}). Mueven las blancas.`
+        : positionTitle
+          ? `Reto corto creado: ${positionTitle}. Comparte el enlace para comenzar.`
+          : 'Sala creada. Comparte el enlace con tu oponente.';
 
     return {
       previousDisconnect,
@@ -259,10 +315,7 @@ export class RoomManager {
         role: 'host',
         color: 'w',
         reconnectToken: hostToken,
-        state: this.buildGameState(
-          room,
-          'Sala creada. Comparte el enlace o invita a la IA.'
-        ),
+        state: this.buildGameState(room, initialNotice),
       },
     };
   }
@@ -705,6 +758,8 @@ export class RoomManager {
         playerColor,
         opponentType: room.opponentType,
         aiDifficulty: room.aiDifficulty,
+        gameMode: room.gameMode,
+        positionTitle: room.positionTitle,
         result: room.result,
         moves: room.moves,
         criticalMoments: ownCriticalMoments,
@@ -1043,6 +1098,7 @@ export class RoomManager {
       color: playerColor,
       piece: appliedMove.piece as PieceType,
       promotion,
+      captured: Boolean(appliedMove.captured),
       castleRook,
     };
 
@@ -1285,6 +1341,9 @@ export class RoomManager {
       inCheck: room.chess.inCheck(),
       opponentType: room.opponentType,
       aiDifficulty: room.aiDifficulty,
+      gameMode: room.gameMode,
+      positionId: room.positionId,
+      positionTitle: room.positionTitle,
       moveSeq: room.moveSeq,
       lastMove: room.lastMove,
       moves: room.status === 'finished' ? room.moves : undefined,

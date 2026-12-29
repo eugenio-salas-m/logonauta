@@ -47,7 +47,9 @@ flowchart LR
 - **Estilos:** Tailwind CSS `^3.4.17` + PostCSS `^8.4.49` + Autoprefixer `^10.4.20`
 - **PWA:** `vite-plugin-pwa ^0.21.1` (Workbox en modo `generateSW`)
 - **Tiempo real y ajedrez:** `socket.io-client ^4.8.1`, `chess.js ^1.1.0`
-- **Motor IA y análisis táctico en navegador:** Stockfish WASM **single-threaded lite** (`stockfish`) ejecutado en un Web Worker dedicado (`client/src/services/stockfishEngine.ts`). Al ser single-threaded no utiliza `SharedArrayBuffer`, por lo que no requiere cabeceras COOP/COEP ni cambios en Cloudflare Worker y funciona de forma uniforme en iOS Safari, Android Chrome y desktop sin consumir CPU de Cloud Run ni cuota de Gemini durante la partida.
+- **Motor IA y análisis táctico en navegador:** Stockfish WASM **single-threaded lite** (`stockfish`) ejecutado en un Web Worker dedicado (`client/src/services/stockfishEngine.ts`). Al ser single-threaded no utiliza `SharedArrayBuffer`, por lo que no requiere cabeceras COOP/COEP ni cambios en Cloudflare Worker y funciona de forma uniforme en iOS Safari, Android Chrome y desktop sin consumir CPU de Cloud Run ni cuota de Gemini durante la partida. Además de jugar y analizar post-partida, respalda el modo **Alerta de riesgo** (evaluación corta local con `MultiPV = 3` exclusiva de `Agente IA + Normal`).
+- **Audio sintético minimalista:** `client/src/services/chessAudio.ts` utiliza **Web Audio API nativa** sin archivos `.mp3`/`.wav` externos (**0 KB** extra en el precaché de Workbox), sintetizando impactos cálidos tipo madera para jugadas, capturas, enroques, jaques y coronación/fin de partida con desbloqueo seguro en el primer gesto móvil.
+- **Posiciones temáticas (Reto corto):** Catálogo estático curado en `client/src/data/themedPositions.ts` con validación estricta en `server/src/data/themedPositions.ts` (`chess.js`), sin base de datos ni persistencia.
 - **Ruteo:** History API nativa (`/`, `/sala/:roomId`) gestionada en `client/src/hooks/useChessRoom.ts` (sin router externo, para mantener la instancia del socket viva durante la transición de `/` a `/sala/:roomId`).
 
 ### Backend (`/server`)
@@ -79,11 +81,13 @@ Logonauta/
 │       ├── main.tsx
 │       ├── App.tsx
 │       ├── types/socket.ts           # Espejo exacto de server/src/types/socket.ts
+│       ├── data/themedPositions.ts   # Catálogo estático curado de posiciones temáticas (Reto corto)
 │       ├── services/
 │       │   ├── socket.ts             # Cliente Socket.io con reconexión controlada
-│       │   └── stockfishEngine.ts    # Wrapper UCI de Web Worker Stockfish WASM (juego + análisis)
-│       ├── hooks/useChessRoom.ts     # Estado de sala, turno Stockfish, análisis, reconexión y SW update
-│       └── components/               # HomeScreen, GameScreen, ChessBoard, ChessPieceSvg,
+│       │   ├── chessAudio.ts         # Síntesis Web Audio API nativa (sin .mp3/.wav)
+│       │   └── stockfishEngine.ts    # Wrapper UCI de Web Worker Stockfish WASM (juego, alerta riesgo y análisis)
+│       ├── hooks/useChessRoom.ts     # Estado de sala, Stockfish, Alerta de riesgo, audio, análisis y reconexión
+│       └── components/               # HomeScreen, NewGameModal, GameScreen, ChessBoard, ChessPieceSvg,
 │                                     # AppLogo, InviteModal, PromotionModal, AnalysisModal, SystemNotice
 └── server/
     ├── package.json
@@ -92,6 +96,7 @@ Logonauta/
         ├── index.ts                  # Express, Cache-Control, MIME WASM, Socket.io, /health, beacon-exit, SIGTERM
         ├── config.ts                 # Variables de entorno y defaults (incl. Gemini API)
         ├── types/socket.ts           # Contratos tipados de Socket.io
+        ├── data/themedPositions.ts   # Catálogo curado y validación estricta de FEN inicial (Reto corto)
         ├── utils/logger.ts           # Logger JSON en una línea por stdout (Cloud Logging)
         ├── ai/geminiAnalyzer.ts      # Analizador post-partida con Gemini API (JSON estructurado en español)
         ├── rooms/roomManager.ts      # Estado en RAM, moves efímeros, timers 30+2 min, gracia 20 s y game:analyze

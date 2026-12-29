@@ -1,18 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Chess } from 'chess.js';
 import type { AnalysisProgressState } from '../components/AnalysisModal';
+import type { RiskPromptState } from '../components/GameScreen';
+import {
+  ensureAudioUnlockListeners,
+  playChessSound,
+  unlockChessAudio,
+  type ChessSoundType,
+} from '../services/chessAudio';
 import {
   createClientSocket,
   type TypedClientSocket,
 } from '../services/socket';
 import { StockfishEngine } from '../services/stockfishEngine';
 import type {
-  AiDifficulty,
   GameAnalysisResult,
   GameStatePayload,
   InactivityWarningPayload,
   PieceColor,
   PlayerRole,
   PromotionPiece,
+  RoomCreatePayload,
 } from '../types/socket';
 
 interface ActiveRoom {
@@ -24,6 +32,7 @@ interface ActiveRoom {
 }
 
 const MIN_AI_THINK_DISPLAY_MS = 320;
+const OPPONENT_SOUND_SETTLE_DELAY_MS = 740;
 
 function extractRoomIdFromPath(pathname: string): string | null {
   const match = pathname.match(/^\/sala\/([A-Za-z0-9_-]+)\/?$/);
@@ -79,11 +88,23 @@ function sendBeaconExit(roomId: string, token: string): void {
   navigator.sendBeacon(url, payload);
 }
 
+function resolveMoveSoundType(state: GameStatePayload): ChessSoundType {
+  if (state.status === 'finished') return 'gameEnd';
+  if (state.inCheck) return 'check';
+  if (state.lastMove?.promotion) return 'promotion';
+  if (state.lastMove?.castleRook) return 'castle';
+  if (state.lastMove?.captured) return 'capture';
+  return 'move';
+}
+
 export function useChessRoom() {
   const socketRef = useRef<TypedClientSocket | null>(null);
   const stockfishRef = useRef<StockfishEngine | null>(null);
   const aiAbortRef = useRef<AbortController | null>(null);
   const analysisAbortRef = useRef<AbortController | null>(null);
+  const riskAbortRef = useRef<AbortController | null>(null);
+  const soundTimerRef = useRef<number | null>(null);
+  const lastAudioSeqRef = useRef<number>(0);
   const intentionalCloseRef = useRef(false);
   const activeRoomRef = useRef<ActiveRoom | null>(null);
   const isReconnectingRef = useRef(false);
@@ -93,7 +114,6 @@ export function useChessRoom() {
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [isOpponentReconnecting, setIsOpponentReconnecting] = useState(false);
   const [isAiThinking, setIsAiThinking] = useState(false);
-  const [isInvitingAi, setIsInvitingAi] = useState(false);
   const [systemNotice, setSystemNotice] = useState<string | null>(null);
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [inactivityClosesAt, setInactivityClosesAt] = useState<number | null>(
@@ -102,6 +122,11 @@ export function useChessRoom() {
   const [inactivitySecondsLeft, setInactivitySecondsLeft] = useState<
     number | null
   >(null);
+
+  // Risk alert + ghost anticipation state (exclusive to AI + Normal)
+  const [riskAlertEnabled, setRiskAlertEnabled] = useState(false);
+  const [isEvaluatingRisk, setIsEvaluatingRisk] = useState(false);
+  const [riskPrompt, setRiskPrompt] = useState<RiskPromptState | null>(null);
 
   // Post-game analysis state
   const [showAnalysisModal, setShowAnalysisModal] = useState(false);
@@ -114,6 +139,26 @@ export function useChessRoom() {
 
   activeRoomRef.current = activeRoom;
   isReconnectingRef.current = isReconnecting;
+
+  useEffect(() => {
+    ensureAudioUnlockListeners();
+  }, []);
+
+  const clearScheduledSound = useCallback(() => {
+    if (soundTimerRef.current !== null) {
+      window.clearTimeout(soundTimerRef.current);
+      soundTimerRef.current = null;
+    }
+  }, []);
+
+  const clearRiskState = useCallback(() => {
+    if (riskAbortRef.current) {
+      riskAbortRef.current.abort();
+      riskAbortRef.current = null;
+    }
+    setIsEvaluatingRisk(false);
+    setRiskPrompt(null);
+  }, []);
 
   const getSocket = useCallback((): TypedClientSocket => {
     if (!socketRef.current) {
@@ -129,26 +174,32 @@ export function useChessRoom() {
     return stockfishRef.current;
   }, []);
 
-  const stopStockfishTasks = useCallback((terminateWorker: boolean) => {
-    if (aiAbortRef.current) {
-      aiAbortRef.current.abort();
-      aiAbortRef.current = null;
-    }
-    if (analysisAbortRef.current) {
-      analysisAbortRef.current.abort();
-      analysisAbortRef.current = null;
-    }
-    if (terminateWorker && stockfishRef.current) {
-      stockfishRef.current.terminate();
-      stockfishRef.current = null;
-    }
-  }, []);
+  const stopStockfishTasks = useCallback(
+    (terminateWorker: boolean) => {
+      if (aiAbortRef.current) {
+        aiAbortRef.current.abort();
+        aiAbortRef.current = null;
+      }
+      if (analysisAbortRef.current) {
+        analysisAbortRef.current.abort();
+        analysisAbortRef.current = null;
+      }
+      clearRiskState();
+      if (terminateWorker && stockfishRef.current) {
+        stockfishRef.current.terminate();
+        stockfishRef.current = null;
+      }
+    },
+    [clearRiskState]
+  );
 
   const redirectToHome = useCallback(
     (notice: string | null) => {
+      clearScheduledSound();
       stopStockfishTasks(true);
       activeRoomRef.current = null;
       isReconnectingRef.current = false;
+      lastAudioSeqRef.current = 0;
       setActiveRoom(null);
       setShowInviteModal(false);
       setShowAnalysisModal(false);
@@ -156,27 +207,28 @@ export function useChessRoom() {
       setAnalysisResult(null);
       setAnalysisUsedFallback(false);
       setAnalysisError(null);
+      setRiskAlertEnabled(false);
       setInactivityClosesAt(null);
       setInactivitySecondsLeft(null);
       setIsConnecting(false);
       setIsReconnecting(false);
       setIsOpponentReconnecting(false);
       setIsAiThinking(false);
-      setIsInvitingAi(false);
       setSystemNotice(notice);
 
       if (window.location.pathname !== '/') {
         window.history.replaceState({}, '', '/');
       }
     },
-    [stopStockfishTasks]
+    [clearScheduledSound, stopStockfishTasks]
   );
 
   useEffect(() => {
     return () => {
+      clearScheduledSound();
       stopStockfishTasks(true);
     };
-  }, [stopStockfishTasks]);
+  }, [clearScheduledSound, stopStockfishTasks]);
 
   const applyInactivityWarning = useCallback(
     (warning: InactivityWarningPayload | null) => {
@@ -210,6 +262,27 @@ export function useChessRoom() {
     return () => window.clearInterval(timer);
   }, [inactivityClosesAt]);
 
+  // Clear risk alert prompt/toggle whenever game finishes or leaves AI + Normal
+  useEffect(() => {
+    const state = activeRoom?.gameState;
+    if (
+      !state ||
+      state.opponentType !== 'ai' ||
+      state.gameMode !== 'normal' ||
+      state.status !== 'playing'
+    ) {
+      clearRiskState();
+      if (state?.status === 'finished') {
+        setRiskAlertEnabled(false);
+      }
+    }
+  }, [
+    activeRoom?.gameState.opponentType,
+    activeRoom?.gameState.gameMode,
+    activeRoom?.gameState.status,
+    clearRiskState,
+  ]);
+
   // Trigger Stockfish Web Worker locally whenever it is Black's turn in an AI room
   useEffect(() => {
     const room = activeRoom;
@@ -230,14 +303,6 @@ export function useChessRoom() {
     const controller = new AbortController();
     aiAbortRef.current = controller;
     setIsAiThinking(true);
-
-    if (import.meta.env.DEV) {
-      console.debug('[Logonauta:AI] Disparando turno Stockfish', {
-        roomId,
-        aiDifficulty,
-        fen,
-      });
-    }
 
     const startedAt = Date.now();
     const engine = getStockfish();
@@ -374,6 +439,8 @@ export function useChessRoom() {
           }
 
           isReconnectingRef.current = false;
+          lastAudioSeqRef.current = response.state.moveSeq;
+          clearRiskState();
           setIsReconnecting(false);
           setIsOpponentReconnecting(false);
           setActiveRoom((prev) =>
@@ -440,11 +507,33 @@ export function useChessRoom() {
     };
 
     const handleGameState = (state: GameStatePayload) => {
+      const current = activeRoomRef.current;
       setIsOpponentReconnecting(false);
-      setActiveRoom((current) =>
-        current
+      clearRiskState();
+
+      if (
+        current &&
+        state.moveSeq > lastAudioSeqRef.current &&
+        state.lastMove
+      ) {
+        lastAudioSeqRef.current = state.moveSeq;
+        const soundType = resolveMoveSoundType(state);
+        clearScheduledSound();
+
+        if (state.lastMove.color !== current.color) {
+          soundTimerRef.current = window.setTimeout(() => {
+            soundTimerRef.current = null;
+            playChessSound(soundType);
+          }, OPPONENT_SOUND_SETTLE_DELAY_MS);
+        } else {
+          playChessSound(soundType);
+        }
+      }
+
+      setActiveRoom((prev) =>
+        prev
           ? {
-              ...current,
+              ...prev,
               gameState: state,
             }
           : null
@@ -478,6 +567,7 @@ export function useChessRoom() {
       }
 
       isReconnectingRef.current = true;
+      clearRiskState();
       setIsReconnecting(true);
       setIsAiThinking(false);
       setSystemNotice('Conexión interrumpida. Reconectando...');
@@ -517,7 +607,13 @@ export function useChessRoom() {
       socket.off('disconnect', handleDisconnect);
       socket.io.off('reconnect_failed', handleReconnectFailed);
     };
-  }, [applyInactivityWarning, getSocket, redirectToHome]);
+  }, [
+    applyInactivityWarning,
+    clearRiskState,
+    clearScheduledSound,
+    getSocket,
+    redirectToHome,
+  ]);
 
   const joinRoomById = useCallback(
     async (roomId: string, isCancelled?: () => boolean) => {
@@ -539,6 +635,9 @@ export function useChessRoom() {
             return;
           }
 
+          lastAudioSeqRef.current = response.state.moveSeq;
+          clearRiskState();
+          setRiskAlertEnabled(false);
           setActiveRoom({
             roomId: response.roomId,
             role: response.role,
@@ -563,7 +662,7 @@ export function useChessRoom() {
         redirectToHome(message);
       }
     },
-    [applyInactivityWarning, getSocket, redirectToHome]
+    [applyInactivityWarning, clearRiskState, getSocket, redirectToHome]
   );
 
   useEffect(() => {
@@ -597,86 +696,255 @@ export function useChessRoom() {
     };
   }, [joinRoomById, redirectToHome]);
 
-  const createRoom = useCallback(async () => {
-    setIsConnecting(true);
-    setSystemNotice(null);
+  const createRoom = useCallback(
+    async (options: RoomCreatePayload) => {
+      unlockChessAudio();
+      setIsConnecting(true);
+      setSystemNotice(null);
 
-    try {
-      const socket = getSocket();
-      await ensureSocketConnected(socket);
+      try {
+        const socket = getSocket();
+        await ensureSocketConnected(socket);
 
-      socket.emit('room:create', (response) => {
-        if (!response.ok) {
+        socket.emit('room:create', options, (response) => {
+          if (!response.ok) {
+            setIsConnecting(false);
+            setSystemNotice(response.message);
+            return;
+          }
+
+          if (response.state.opponentType === 'ai') {
+            getStockfish().warmup();
+          }
+
+          lastAudioSeqRef.current = response.state.moveSeq;
+          clearRiskState();
+          setRiskAlertEnabled(false);
+          window.history.pushState({}, '', `/sala/${response.roomId}`);
+          setActiveRoom({
+            roomId: response.roomId,
+            role: response.role,
+            color: response.color,
+            reconnectToken: response.reconnectToken,
+            gameState: response.state,
+          });
+          setIsReconnecting(false);
+          setIsOpponentReconnecting(false);
+          setIsAiThinking(false);
+          setSystemNotice(response.state.notice ?? null);
+          setShowInviteModal(response.state.opponentType === 'human');
           setIsConnecting(false);
-          setSystemNotice(response.message);
-          return;
-        }
-
-        window.history.pushState({}, '', `/sala/${response.roomId}`);
-        setActiveRoom({
-          roomId: response.roomId,
-          role: response.role,
-          color: response.color,
-          reconnectToken: response.reconnectToken,
-          gameState: response.state,
         });
-        setIsReconnecting(false);
-        setIsOpponentReconnecting(false);
-        setIsAiThinking(false);
-        setSystemNotice(response.state.notice ?? null);
-        setShowInviteModal(true);
+      } catch (error) {
         setIsConnecting(false);
-      });
-    } catch (error) {
-      setIsConnecting(false);
-      setSystemNotice(
-        error instanceof Error
-          ? error.message
-          : 'No se pudo crear la sala.'
-      );
-    }
-  }, [getSocket]);
+        setSystemNotice(
+          error instanceof Error ? error.message : 'No se pudo crear la sala.'
+        );
+      }
+    },
+    [clearRiskState, getSocket, getStockfish]
+  );
 
-  const inviteAi = useCallback(
-    (difficulty: AiDifficulty): Promise<boolean> => {
+  const emitMoveToServer = useCallback(
+    (from: string, to: string, promotion?: PromotionPiece) => {
       const current = activeRoomRef.current;
       const socket = socketRef.current;
-      if (!current || current.role !== 'host' || !socket?.connected) {
-        return Promise.resolve(false);
+      if (!current || !socket?.connected) return;
+
+      socket.emit(
+        'game:move',
+        { roomId: current.roomId, from, to, promotion },
+        () => {
+          // El servidor difunde game:state cuando la jugada es válida;
+          // las jugadas ilegales se rechazan silenciosamente sin sugerencias.
+        }
+      );
+    },
+    []
+  );
+
+  const toggleRiskAlert = useCallback(() => {
+    unlockChessAudio();
+    setRiskAlertEnabled((current) => {
+      const next = !current;
+      if (!next) {
+        clearRiskState();
+      }
+      return next;
+    });
+  }, [clearRiskState]);
+
+  const makeMove = useCallback(
+    (from: string, to: string, promotion?: PromotionPiece) => {
+      unlockChessAudio();
+      const current = activeRoomRef.current;
+      const socket = socketRef.current;
+      if (!current || !socket?.connected) return;
+
+      const shouldCheckRisk =
+        riskAlertEnabled &&
+        current.role === 'host' &&
+        current.color === 'w' &&
+        current.gameState.opponentType === 'ai' &&
+        current.gameState.gameMode === 'normal' &&
+        current.gameState.moveSeq >= 1 &&
+        current.gameState.status === 'playing' &&
+        current.gameState.turn === 'w';
+
+      if (!shouldCheckRisk) {
+        emitMoveToServer(from, to, promotion);
+        return;
       }
 
-      setIsInvitingAi(true);
-      return new Promise((resolve) => {
-        socket.emit(
-          'room:invite_ai',
-          { roomId: current.roomId, difficulty },
-          (response) => {
-            setIsInvitingAi(false);
-            if (!response.ok) {
-              setSystemNotice(response.message);
-              resolve(false);
-              return;
-            }
+      const fenBefore = current.gameState.fen;
+      const probe = new Chess(fenBefore);
+      let applied;
+      try {
+        applied = probe.move({ from, to, promotion });
+      } catch {
+        applied = null;
+      }
+      if (!applied) {
+        // Jugada ilegal: se ignora en silencio sin sugerencias
+        return;
+      }
 
-            // Precarga el Web Worker de Stockfish inmediatamente al invitar IA
-            getStockfish().warmup();
+      const fenAfterCandidate = probe.fen();
+      const { roomId } = current;
 
-            setShowInviteModal(false);
-            setActiveRoom((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    gameState: response.state,
-                  }
-                : null
-            );
-            setSystemNotice(response.state.notice ?? null);
-            resolve(true);
+      clearRiskState();
+      const controller = new AbortController();
+      riskAbortRef.current = controller;
+      setIsEvaluatingRisk(true);
+
+      const engine = getStockfish();
+      void engine
+        .evaluateCandidateMove(
+          fenBefore,
+          { from, to, promotion },
+          controller.signal
+        )
+        .then((assessment) => {
+          if (controller.signal.aborted) return;
+
+          const latest = activeRoomRef.current;
+          if (
+            !latest ||
+            latest.roomId !== roomId ||
+            latest.gameState.fen !== fenBefore
+          ) {
+            return;
           }
-        );
-      });
+
+          if (assessment.isRisky && assessment.bestReplyUci) {
+            setRiskPrompt({
+              phase: 'confirm',
+              candidate: { from, to, promotion },
+              fenBefore,
+              fenAfterCandidate,
+              bestReplyUci: assessment.bestReplyUci,
+              acceptableReplies: assessment.acceptableReplies,
+            });
+            return;
+          }
+
+          emitMoveToServer(from, to, promotion);
+        })
+        .catch((error: unknown) => {
+          if (error instanceof Error && error.name === 'AbortError') return;
+          emitMoveToServer(from, to, promotion);
+        })
+        .finally(() => {
+          if (riskAbortRef.current === controller) {
+            riskAbortRef.current = null;
+            setIsEvaluatingRisk(false);
+          }
+        });
     },
-    [getStockfish]
+    [clearRiskState, emitMoveToServer, getStockfish, riskAlertEnabled]
+  );
+
+  const confirmRiskyMove = useCallback(() => {
+    unlockChessAudio();
+    if (!riskPrompt) return;
+    const { from, to, promotion } = riskPrompt.candidate;
+    clearRiskState();
+    emitMoveToServer(from, to, promotion);
+  }, [clearRiskState, emitMoveToServer, riskPrompt]);
+
+  const startGuessReply = useCallback(() => {
+    unlockChessAudio();
+    setRiskPrompt((prev) =>
+      prev ? { ...prev, phase: 'guess_reply' } : null
+    );
+    setSystemNotice(
+      'Mueve la pieza negra con la que crees que responderá el rival.'
+    );
+  }, []);
+
+  const submitReplyGuess = useCallback(
+    (from: string, to: string, promotion?: PromotionPiece) => {
+      unlockChessAudio();
+      if (!riskPrompt || riskPrompt.phase !== 'guess_reply') return;
+
+      const probe = new Chess(riskPrompt.fenAfterCandidate);
+      let applied;
+      try {
+        applied = probe.move({ from, to, promotion });
+      } catch {
+        applied = null;
+      }
+      if (!applied) {
+        // Jugada ilegal de negras en vista fantasma: se ignora en silencio
+        return;
+      }
+
+      const guessUci = `${applied.from}${applied.to}${applied.promotion ?? ''}`;
+      const isDirectMateMatch =
+        probe.isCheckmate() &&
+        (() => {
+          try {
+            const bestCheck = new Chess(riskPrompt.fenAfterCandidate);
+            const bestFrom = riskPrompt.bestReplyUci.slice(0, 2);
+            const bestTo = riskPrompt.bestReplyUci.slice(2, 4);
+            const bestPromo = riskPrompt.bestReplyUci[4] as
+              | PromotionPiece
+              | undefined;
+            bestCheck.move({
+              from: bestFrom,
+              to: bestTo,
+              promotion: bestPromo,
+            });
+            return bestCheck.isCheckmate();
+          } catch {
+            return false;
+          }
+        })();
+
+      const guessedCorrectly =
+        riskPrompt.acceptableReplies.includes(guessUci) || isDirectMateMatch;
+
+      const originalCandidate = riskPrompt.candidate;
+      clearRiskState();
+
+      if (guessedCorrectly) {
+        playChessSound('move');
+        setSystemNotice(
+          '¡Bien visto! Descartamos tu jugada de riesgo para que intentes otra.'
+        );
+        return;
+      }
+
+      setSystemNotice(
+        'Esa no era la amenaza principal del rival. Se confirma tu jugada.'
+      );
+      emitMoveToServer(
+        originalCandidate.from,
+        originalCandidate.to,
+        originalCandidate.promotion
+      );
+    },
+    [clearRiskState, emitMoveToServer, riskPrompt]
   );
 
   const analyzeGame = useCallback(() => {
@@ -727,7 +995,9 @@ export function useChessRoom() {
 
         if (!socket?.connected) {
           setAnalysisProgress(null);
-          setAnalysisError('Sin conexión con el servidor para generar el diagnóstico.');
+          setAnalysisError(
+            'Sin conexión con el servidor para generar el diagnóstico.'
+          );
           return;
         }
 
@@ -778,24 +1048,6 @@ export function useChessRoom() {
     setShowAnalysisModal(false);
   }, []);
 
-  const makeMove = useCallback(
-    (from: string, to: string, promotion?: PromotionPiece) => {
-      const current = activeRoomRef.current;
-      const socket = socketRef.current;
-      if (!current || !socket?.connected) return;
-
-      socket.emit(
-        'game:move',
-        { roomId: current.roomId, from, to, promotion },
-        () => {
-          // El servidor difunde game:state cuando la jugada es válida;
-          // las jugadas ilegales se rechazan silenciosamente sin sugerencias.
-        }
-      );
-    },
-    []
-  );
-
   const endGame = useCallback(() => {
     const current = activeRoomRef.current;
     const socket = socketRef.current;
@@ -836,7 +1088,9 @@ export function useChessRoom() {
     isReconnecting,
     isOpponentReconnecting,
     isAiThinking,
-    isInvitingAi,
+    riskAlertEnabled,
+    isEvaluatingRisk,
+    riskPrompt,
     systemNotice,
     inactivitySecondsLeft,
     showInviteModal,
@@ -848,7 +1102,10 @@ export function useChessRoom() {
     openInviteModal: () => setShowInviteModal(true),
     closeInviteModal: () => setShowInviteModal(false),
     createRoom,
-    inviteAi,
+    toggleRiskAlert,
+    confirmRiskyMove,
+    startGuessReply,
+    submitReplyGuess,
     analyzeGame,
     closeAnalysisModal,
     makeMove,

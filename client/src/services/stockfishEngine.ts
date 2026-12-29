@@ -20,6 +20,21 @@ interface SearchEvaluation {
   mateIn: number | null;
 }
 
+interface MultiPvLine {
+  rank: number;
+  firstMoveUci: string;
+  whiteCp: number;
+  mateIn: number | null;
+}
+
+export interface CandidateMoveRiskAssessment {
+  isRisky: boolean;
+  cpLoss: number;
+  allowsMate: boolean;
+  bestReplyUci: string | null;
+  acceptableReplies: string[];
+}
+
 export const STOCKFISH_WORKER_URL = '/stockfish/stockfish-19-lite-single.js';
 
 const DIFFICULTY_PROFILES: Record<AiDifficulty, DifficultyProfile> = {
@@ -30,6 +45,12 @@ const DIFFICULTY_PROFILES: Record<AiDifficulty, DifficultyProfile> = {
 
 const ANALYSIS_DEPTH = 10;
 const ANALYSIS_MOVETIME_MS = 180;
+
+const RISK_EVAL_DEPTH = 10;
+const RISK_BEFORE_MOVETIME_MS = 160;
+const RISK_AFTER_MOVETIME_MS = 260;
+const RISK_CP_LOSS_THRESHOLD = 150;
+const RISK_EQUIVALENCE_CP_MARGIN = 60;
 
 const PIECE_NAMES_ES: Record<string, string> = {
   p: 'Peón',
@@ -360,6 +381,249 @@ export class StockfishEngine {
     }
     worker.postMessage(`setoption name Skill Level value ${skillLevel}`);
     await this.waitForReady(signal);
+  }
+
+  private async configureMultiPv(
+    multiPv: number,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const worker = this.worker;
+    if (!worker) {
+      throw new Error('Worker Stockfish no disponible.');
+    }
+    worker.postMessage(`setoption name MultiPV value ${multiPv}`);
+    await this.waitForReady(signal);
+  }
+
+  private searchMultiPvPosition(
+    fen: string,
+    options: { depth: number; movetime: number },
+    signal?: AbortSignal
+  ): Promise<{ bestMoveUci: string | null; lines: MultiPvLine[] }> {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(createAbortError());
+        return;
+      }
+
+      const worker = this.worker;
+      if (!worker) {
+        reject(new Error('Worker Stockfish no disponible.'));
+        return;
+      }
+
+      const sideToMove: PieceColor = fen.split(' ')[1] === 'b' ? 'b' : 'w';
+      const linesByRank = new Map<number, MultiPvLine>();
+      let settled = false;
+
+      const timeout = window.setTimeout(() => {
+        if (settled) return;
+        worker.postMessage('stop');
+      }, options.movetime + 4000);
+
+      const onLine = (line: string) => {
+        if (line.startsWith('info ') && line.includes(' pv ')) {
+          const pvMatch = line.match(/\bpv\s+([a-h][1-8][a-h][1-8][qrbn]?)/i);
+          if (!pvMatch) return;
+
+          const firstMoveUci = pvMatch[1].toLowerCase();
+          const rankMatch = line.match(/\bmultipv\s+(\d+)\b/);
+          const rank = rankMatch ? Number.parseInt(rankMatch[1], 10) : 1;
+
+          let whiteCp = 0;
+          let mateIn: number | null = null;
+          const mateMatch = line.match(/\bscore mate (-?\d+)\b/);
+          if (mateMatch) {
+            const rawMate = Number.parseInt(mateMatch[1], 10);
+            const normalizedMate = sideToMove === 'w' ? rawMate : -rawMate;
+            mateIn = normalizedMate;
+            if (normalizedMate > 0) {
+              whiteCp = 10000 - normalizedMate * 10;
+            } else if (normalizedMate < 0) {
+              whiteCp = -10000 - normalizedMate * 10;
+            } else {
+              whiteCp = sideToMove === 'w' ? -10000 : 10000;
+            }
+          } else {
+            const cpMatch = line.match(/\bscore cp (-?\d+)\b/);
+            if (!cpMatch) return;
+            const rawCp = Number.parseInt(cpMatch[1], 10);
+            whiteCp = sideToMove === 'w' ? rawCp : -rawCp;
+          }
+
+          linesByRank.set(rank, { rank, firstMoveUci, whiteCp, mateIn });
+          return;
+        }
+
+        if (line.startsWith('bestmove ')) {
+          settled = true;
+          cleanup();
+          const token = line.split(/\s+/)[1] ?? '';
+          const bestMoveUci =
+            token && token !== '(none)' ? token.toLowerCase() : null;
+          const lines = Array.from(linesByRank.values()).sort(
+            (a, b) => a.rank - b.rank
+          );
+          resolve({ bestMoveUci, lines });
+        }
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        worker.postMessage('stop');
+        reject(createAbortError());
+      };
+
+      const cleanup = () => {
+        window.clearTimeout(timeout);
+        this.lineListeners.delete(onLine);
+        signal?.removeEventListener('abort', onAbort);
+      };
+
+      this.lineListeners.add(onLine);
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      worker.postMessage(`position fen ${fen}`);
+      worker.postMessage(
+        `go depth ${options.depth} movetime ${options.movetime}`
+      );
+    });
+  }
+
+  async evaluateCandidateMove(
+    fenBefore: string,
+    candidate: { from: string; to: string; promotion?: PromotionPiece },
+    signal?: AbortSignal
+  ): Promise<CandidateMoveRiskAssessment> {
+    const safeResult: CandidateMoveRiskAssessment = {
+      isRisky: false,
+      cpLoss: 0,
+      allowsMate: false,
+      bestReplyUci: null,
+      acceptableReplies: [],
+    };
+
+    const probe = new Chess(fenBefore);
+    let applied;
+    try {
+      applied = probe.move({
+        from: candidate.from,
+        to: candidate.to,
+        promotion: candidate.promotion,
+      });
+    } catch {
+      return safeResult;
+    }
+
+    if (!applied || probe.isGameOver()) {
+      return safeResult;
+    }
+
+    const candidateUci = `${applied.from}${applied.to}${applied.promotion ?? ''}`;
+    const fenAfter = probe.fen();
+
+    return this.enqueue(async () => {
+      if (signal?.aborted) throw createAbortError();
+
+      try {
+        await this.ensureReady();
+        await this.configureSkillLevel(20, signal);
+        await this.configureMultiPv(1, signal);
+
+        const before = await this.searchPosition(
+          fenBefore,
+          {
+            skillLevel: 20,
+            depth: RISK_EVAL_DEPTH,
+            movetime: RISK_BEFORE_MOVETIME_MS,
+          },
+          signal
+        );
+
+        if (before.bestMoveUci && before.bestMoveUci === candidateUci) {
+          return safeResult;
+        }
+
+        await this.configureMultiPv(3, signal);
+        const after = await this.searchMultiPvPosition(
+          fenAfter,
+          {
+            depth: RISK_EVAL_DEPTH,
+            movetime: RISK_AFTER_MOVETIME_MS,
+          },
+          signal
+        );
+
+        const topLine = after.lines[0];
+        const bestReplyUci = topLine?.firstMoveUci ?? after.bestMoveUci;
+        if (!topLine || !bestReplyUci) {
+          return safeResult;
+        }
+
+        const cpLoss = Math.max(0, before.whiteCp - topLine.whiteCp);
+        const allowsMate =
+          topLine.mateIn !== null &&
+          topLine.mateIn < 0 &&
+          !(before.mateIn !== null && before.mateIn < 0);
+        const missesMate =
+          before.mateIn !== null &&
+          before.mateIn > 0 &&
+          !(topLine.mateIn !== null && topLine.mateIn > 0);
+
+        const isRisky =
+          cpLoss >= RISK_CP_LOSS_THRESHOLD || allowsMate || missesMate;
+
+        if (!isRisky) {
+          return {
+            isRisky: false,
+            cpLoss,
+            allowsMate: false,
+            bestReplyUci,
+            acceptableReplies: [bestReplyUci],
+          };
+        }
+
+        const topBlackCp = -topLine.whiteCp;
+        const acceptableSet = new Set<string>([bestReplyUci]);
+        for (const line of after.lines) {
+          const lineBlackCp = -line.whiteCp;
+          const withinMargin =
+            topBlackCp - lineBlackCp <= RISK_EQUIVALENCE_CP_MARGIN;
+          const bothForcedMateForBlack =
+            allowsMate && line.mateIn !== null && line.mateIn < 0;
+          if (withinMargin || bothForcedMateForBlack) {
+            acceptableSet.add(line.firstMoveUci);
+          }
+        }
+
+        return {
+          isRisky: true,
+          cpLoss,
+          allowsMate,
+          bestReplyUci,
+          acceptableReplies: Array.from(acceptableSet),
+        };
+      } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') {
+          throw error;
+        }
+        console.warn(
+          '[Logonauta:Stockfish] Falló evaluación de Alerta de riesgo:',
+          error
+        );
+        return safeResult;
+      } finally {
+        if (this.worker && !signal?.aborted) {
+          try {
+            await this.configureMultiPv(1);
+          } catch {
+            // ignorar en limpieza
+          }
+        }
+      }
+    });
   }
 
   async computeMove(

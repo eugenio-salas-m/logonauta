@@ -15,7 +15,7 @@ Contratos tipados definidos de forma simétrica en `server/src/types/socket.ts` 
 
 | Evento | Payload entrada | Respuesta `ack` | Efectos y validaciones |
 | :--- | :--- | :--- | :--- |
-| `room:create` | *(ninguno)* | `RoomCreateResponse` | Verifica `MAX_ACTIVE_ROOMS`. Si el socket ya estaba en otra sala, la abandona primero (`previousDisconnect`). Crea sala en RAM, inicia timer de inactividad (30 min), une al socket a la sala y devuelve `{ ok: true, roomId, role: 'host', color: 'w', reconnectToken, state }`. |
+| `room:create` | `RoomCreatePayload` *(opcional)* | `RoomCreateResponse` | Verifica `MAX_ACTIVE_ROOMS`. Si el socket ya estaba en otra sala, la abandona primero (`previousDisconnect`). Acepta opcionalmente `{ opponentType?: 'human' \| 'ai', aiDifficulty?, gameMode?: 'normal' \| 'short_challenge', positionId?, initialFen? }`. En `short_challenge` valida `positionId` contra el catálogo curado y/o `initialFen` en `chess.js` (`INVALID_PAYLOAD` si es inválido, no es turno `'w'` o ya está terminada). Si `opponentType === 'ai'`, la sala nace en `status: 'playing'`. Crea la sala en RAM, inicia timer de inactividad (30 min), une al socket y devuelve `{ ok: true, roomId, role: 'host', color: 'w', reconnectToken, state }`. |
 | `room:join` | `{ roomId: string }` | `RoomJoinResponse` | Valida formato (`/^[A-Za-z0-9_-]{6,32}$/`) y existencia (`ROOM_NOT_FOUND`). Rechaza al propio anfitrión o terceros (`ROOM_FULL`, incluso durante la gracia de 20 s del invitado). Re-join del mismo `guestSocketId` es idempotente. Si venía de otra sala, notifica al oponente previo. Asigna `guest` (`b`), genera `guestToken`, notifica `room:guest_joined` al anfitrión y devuelve estado + `inactivityWarning` si está activa. |
 | `room:reconnect` | `{ roomId: string, token: string }` | `RoomReconnectResponse` | Valida `roomId` y formato de `token` (`/^[A-Za-z0-9_-]{16,64}$/`). Compara en tiempo constante con `hostToken` o `guestToken`. Cancela el timer de gracia (`hostDisconnectTimer` o `guestDisconnectTimer`), desconecta el socket previo si seguía abierto, reincorpora el nuevo socket a la sala, notifica `room:opponent_reconnected` al oponente y devuelve estado + `inactivityWarning`. |
 | `room:leave` | `{ roomId: string }` | `RoomLeaveResponse` *(opcional)* | Exclusivo para el invitado (`FORBIDDEN` si no es `guestSocketId`). Libera inmediatamente el asiento (`guestSocketId = null`, `guestToken = null`), pasa `status` a `'waiting'` (si no estaba `'finished'`), ejecuta `socket.leave(roomId)` y emite `room:guest_left` al anfitrión manteniendo el `FEN`. |
@@ -48,7 +48,16 @@ Contratos tipados definidos de forma simétrica en `server/src/types/socket.ts` 
 ```ts
 export type AiDifficulty = 'easy' | 'medium' | 'hard';
 export type OpponentType = 'human' | 'ai';
+export type GameMode = 'normal' | 'short_challenge';
 export type MistakeSeverity = 'inaccuracy' | 'mistake' | 'blunder';
+
+export interface RoomCreatePayload {
+  opponentType?: OpponentType;
+  aiDifficulty?: AiDifficulty;
+  gameMode?: GameMode;
+  positionId?: string;
+  initialFen?: string;
+}
 
 export interface LastMoveInfo {
   from: string;
@@ -56,6 +65,7 @@ export interface LastMoveInfo {
   color: 'w' | 'b';
   piece: 'p' | 'n' | 'b' | 'r' | 'q' | 'k';
   promotion?: 'q' | 'r' | 'b' | 'n';
+  captured?: boolean;
   castleRook?: { from: string; to: string };
 }
 
@@ -116,6 +126,9 @@ export interface GameStatePayload {
   inCheck: boolean;
   opponentType: OpponentType;
   aiDifficulty?: AiDifficulty;
+  gameMode: GameMode;
+  positionId?: string;
+  positionTitle?: string;
   moveSeq: number;
   lastMove?: LastMoveInfo;
   moves?: RecordedMove[];
@@ -164,7 +177,7 @@ export interface GameStatePayload {
 | `ROOM_NOT_FOUND` | `roomId` con formato inválido o sala inexistente/cerrada. |
 | `ROOM_FULL` | Ya existen 2 jugadores (o el invitado está en ventana de gracia de 20 s), o el anfitrión intenta hacer `room:join` a su propia sala. |
 | `INVALID_ROOM` | Reservado para validación de sala inválida. |
-| `INVALID_PAYLOAD` | Payload nulo, malformado, casilla fuera de `a1-h8` o promoción inválida en `game:move`. |
+| `INVALID_PAYLOAD` | Payload nulo, malformado, casilla fuera de `a1-h8`, promoción inválida en `game:move`, o configuración/`positionId`/`initialFen` inválido en `room:create`. |
 | `INVALID_TOKEN` | Token de `room:reconnect` con formato inválido o que no coincide con `hostToken` ni `guestToken`. |
 | `SERVER_BUSY` | Se alcanzó `MAX_ACTIVE_ROOMS` en `room:create`. |
 | `NOT_IN_ROOM` | El socket intenta mover en una sala a la que no pertenece. |

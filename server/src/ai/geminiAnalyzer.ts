@@ -3,6 +3,7 @@ import type {
   CriticalMomentInput,
   GameAnalysisMistake,
   GameAnalysisResult,
+  GameMode,
   GameResult,
   MistakeSeverity,
   OpponentType,
@@ -23,6 +24,8 @@ export interface GameAnalyzeRequest {
   playerColor: PieceColor;
   opponentType: OpponentType;
   aiDifficulty?: AiDifficulty;
+  gameMode?: GameMode;
+  positionTitle?: string;
   result?: GameResult;
   moves: RecordedMove[];
   criticalMoments: CriticalMomentInput[];
@@ -365,8 +368,14 @@ export class GeminiGameAnalyzer {
               .join('\n')
           : `Stockfish no detectó errores tácticos mayores a 50 centipeones en las jugadas de ${sideLabel}.`;
 
+      const modeContext =
+        scopedRequest.gameMode === 'short_challenge'
+          ? `Modo: Reto corto (${scopedRequest.positionTitle ?? 'Posición temática'}). Posición inicial FEN: ${scopedRequest.moves[0]?.fenBefore ?? 'temática'}.`
+          : 'Modo: Partida normal (posición inicial estándar).';
+
       const userPrompt = [
         `Jugador analizado (perspectiva EXCLUSIVA): ${sideLabel} (contra ${opponentLabel} con ${opponentSideLabel}).`,
+        modeContext,
         `Resultado: ${formatResultText(scopedRequest.result)}.`,
         `Secuencia completa de la partida como contexto (${scopedRequest.moves.length} medias jugadas): ${formatCompactMoves(scopedRequest.moves)}`,
         `Momentos críticos EXCLUSIVOS de ${sideLabel} detectados por Stockfish:`,

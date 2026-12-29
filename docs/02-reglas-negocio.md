@@ -11,8 +11,14 @@ Este documento especifica el comportamiento funcional exacto implementado en `se
    - No existe historial de jugadas visible durante la partida ni reloj de ajedrez. *(El servidor registra un arreglo efímero `moves` en RAM únicamente para alimentar «Analizar partida» cuando `status === 'finished'`, y lo destruye al cerrarse la sala.)*
    - **Cero sugerencias de jugadas:** `ChessBoard.tsx` nunca muestra puntos de casillas legales, flechas ni resaltado persistente del último movimiento. Solo marca con un borde sutil la casilla de la pieza propia actualmente seleccionada y reproduce una animación transitoria de ~1 s en jugadas del oponente que limpia todo resaltado al terminar.
    - **Sin chat:** La única comunicación escrita visible en pantalla son los avisos del sistema (`SystemNotice.tsx`).
-3. **Entrada mínima e identidad visual:** La pantalla inicial (`/`) conserva un diseño estrictamente minimalista mostrando únicamente el botón principal con el ícono de Caballo blanco (`ChessPieceSvg` `type="n"`, texto oculto `sr-only` y `aria-label="Jugar"`) y, si corresponde, el aviso del sistema (`SystemNotice`) tras una redirección o cierre previo. En `GameScreen.tsx`, `AppLogo` se muestra de forma discreta (`24×24`) junto al indicador de rol en el encabezado.
-4. **Enlaces a salas cerradas o inválidas:** Si un usuario abre `/sala/:roomId` de una partida inexistente, ya cerrada o llena, el cliente limpia la URL con `window.history.replaceState({}, '', '/')`, regresa a `/` y muestra el aviso del sistema correspondiente.
+3. **Entrada mínima, configuración previa y tablero limpio:**
+   - La pantalla inicial (`/`) conserva el diseño estrictamente minimalista mostrando únicamente el botón icónico del Caballo blanco (`ChessPieceSvg` `type="n"`, `aria-label="Jugar"`, texto `sr-only`) y `SystemNotice` si corresponde.
+   - Al pulsar el botón del Caballo blanco (lo que además desbloquea `AudioContext` en iOS/Android), se abre el cuadro limpio de configuración previa (`NewGameModal.tsx`) con dos secciones de dos opciones cada una antes de entrar al tablero:
+     - **Tipo de oponente:** `1 vs 1` o `Agente IA` (despliega los 3 niveles de Stockfish: *Fácil*, *Medio*, *Difícil*).
+     - **Modo de juego:** `Normal` o `Reto corto` (despliega el selector de posiciones temáticas curadas de `themedPositions.ts`).
+   - En la vista del tablero (`GameScreen.tsx`) se omite `AppLogo` para dejar el área de juego aún más limpia (manteniendo el isotipo oficial en `favicon.svg` e iconos PWA).
+4. **Sonidos minimalistas siempre activos (`chessAudio.ts`):** Síntesis nativa vía Web Audio API (sin archivos de audio externos) con golpes secos y cálidos tipo madera para movimiento normal, captura, enroque, jaque y coronación/fin de partida. El `AudioContext` se desbloquea tras el primer gesto del usuario; el sonido de la jugada propia es inmediato y el de la jugada del oponente se sincroniza con el asentamiento de la animación de ~1 s (sin sonar en carga inicial ni reconexión).
+5. **Enlaces a salas cerradas o inválidas:** Si un usuario abre `/sala/:roomId` de una partida inexistente, ya cerrada o llena, el cliente limpia la URL con `window.history.replaceState({}, '', '/')`, regresa a `/` y muestra el aviso del sistema correspondiente.
 
 ---
 
@@ -25,8 +31,9 @@ Cada sala vive en `RoomManager` dentro de `rooms: Map<string, Room>` con índice
 - **`hostToken` / `guestToken`:** Tokens efímeros de 16 bytes `base64url` (`/^[A-Za-z0-9_-]{16,64}$/`), verificados con `crypto.timingSafeEqual` para autorizar reconexión (`room:reconnect`) y cierre por beacon (`POST /api/rooms/beacon-exit`).
 - **`chess`:** Instancia de `Chess` (`chess.js`) como única fuente de verdad del tablero.
 - **`moves` y `moveSeq`:** Arreglo efímero de jugadas registradas en RAM (`ply`, `color`, `san`, `uci`, `fenBefore`, `fenAfter`) y contador monotónico `moveSeq` + `lastMove` (con `castleRook` para animación). `moves` solo se expone al cliente cuando `status === 'finished'` y se borra al destruirse la sala.
-- **`opponentType` / `aiDifficulty`:** `'human'` (por defecto) o `'ai'` con dificultad `'easy' | 'medium' | 'hard'` (ejecutado localmente en el cliente con Stockfish WASM).
-- **`analysisAbortController` / `cachedAnalysis`:** Controlador `AbortController` para cancelar llamadas de `game:analyze` a Gemini al destruir la sala o apagar el servidor, y caché efímero en RAM por color para evitar doble consumo si el jugador reabre el modal.
+- **`opponentType` / `aiDifficulty`:** `'human'` (por defecto) o `'ai'` con dificultad `'easy' | 'medium' | 'hard'` (ejecutado localmente en el cliente con Stockfish WASM). Si se crea la sala como `'ai'`, nace directamente en `status: 'playing'`.
+- **`gameMode` / `positionId` / `positionTitle`:** `'normal'` (FEN estándar) o `'short_challenge'` (posición temática validada en servidor con `chess.js` desde `themedPositions.ts`).
+- **`analysisAbortControllers` / `cachedAnalysis`:** Mapas por color (`Partial<Record<PieceColor, ...>>`) para cancelar llamadas de `game:analyze` a Gemini al destruir la sala o apagar el servidor y evitar doble consumo si cada jugador reabre el modal.
 - **`status`:** `'waiting' | 'playing' | 'finished'`.
 - **`result`:** Presente solo cuando `status === 'finished'` (`checkmate`, `stalemate`, `threefold`, `insufficient_material`, `draw`).
 - **Temporizadores por sala (4 referencias):** `warningTimer`, `closeTimer`, `hostDisconnectTimer`, `guestDisconnectTimer`.
@@ -39,8 +46,9 @@ Cada sala vive en `RoomManager` dentro de `rooms: Map<string, Room>` con índice
 | Aspecto | Anfitrión (`host`) | Invitado (`guest`) | Tercero |
 | :--- | :--- | :--- | :--- |
 | **Color y orientación** | Blancas (`w`), abajo | Negras (`b`), tablero invertido | Rechazado (`ROOM_FULL`) |
-| **Ingreso** | Botón «Jugar» (`room:create`) | Enlace `/sala/:roomId` (`room:join`) | Redirigido a `/` con aviso |
-| **Modal de invitación / IA** | Se abre al crear; se cierra automáticamente al unirse un invitado o confirmar IA; mientras `status === 'waiting'` muestra los botones **«Enlace»** e **«Invitar IA»** (despliega 3 radio buttons: *Fácil*, *Medio*, *Difícil*). | No aplica | No aplica |
+| **Ingreso** | Botón del Caballo → `NewGameModal` (`room:create`) | Enlace `/sala/:roomId` (`room:join`) | Redirigido a `/` con aviso |
+| **Botón «Enlace» / `InviteModal`** | Visible **únicamente en modo `1 vs 1`** mientras `status === 'waiting'` (`InviteModal` se abre al crear una sala `1 vs 1` y se cierra al unirse un invitado). Nunca visible en modo `Agente IA`. | No aplica | No aplica |
+| **Botón «Alerta de riesgo»** | Visible **únicamente en modo `Agente IA + Normal`** tras la primera jugada (`moveSeq >= 1`) y desaparece al finalizar la partida (`status === 'finished'`). No disponible en `1 vs 1` ni en `Reto corto`. | No aplica | No aplica |
 | **Botón de salida / cierre** | **«Terminar juego»** → confirmación en 2 pasos (4 s: *«¿Confirmar cierre?»*) → emite `game:end` y **destruye la sala** para ambos. | **«Salir de la partida»** → confirmación en 2 pasos (4 s: *«¿Confirmar salida?»*) → emite `room:leave` y **solo libera su puesto** manteniendo el tablero. | No aplica |
 | **Permiso sobre `game:end`** | Permitido (`ENDED_BY_HOST`) | Bloqueado en servidor | Bloqueado en servidor |
 
@@ -74,13 +82,26 @@ Cada sala vive en `RoomManager` dentro de `rooms: Map<string, Room>` con índice
      3. **~250 ms:** Asentamiento en el nuevo `FEN` y limpieza total de cualquier resaltado para mantener el tablero minimalista.
 4. **Coronación de peón:** El cliente abre `PromotionModal` (`q`, `r`, `b`, `n`) únicamente cuando detecta un intento geométrico de peón avanzando a su fila de coronación (`7→8` blancas, `2→1` negras con `|Δcolumna| ≤ 1`), sin consultar ni exponer legalidad.
 5. **Agente IA local con Stockfish WASM en Web Worker:**
-   - El anfitrión puede invitar a la IA (`room:invite_ai`) únicamente cuando `status === 'waiting'`, eligiendo `easy` (*Fácil*), `medium` (*Medio*) o `hard` (*Difícil*). Si un invitado humano salió antes, el anfitrión puede continuar la posición actual contra Stockfish.
+   - El anfitrión elige **Agente IA** y la dificultad (*Fácil*, *Medio*, *Difícil*) en `NewGameModal.tsx` antes de entrar al tablero (la sala se crea directamente con `opponentType = 'ai'` y `status = 'playing'`). El evento `room:invite_ai` se conserva retrocompatible en servidor para salas `waiting` existentes.
    - Calibración UCI en el Web Worker single-threaded lite del cliente:
      - **Fácil (`easy`):** `Skill Level = 2`, `depth = 5`, `movetime = 250 ms`.
      - **Medio (`medium`):** `Skill Level = 10`, `depth = 10`, `movetime = 600 ms`.
      - **Difícil (`hard`):** `Skill Level = 20`, `depth = 15`, `movetime = 1200 ms`.
    - Stockfish juega con **Negras (`b`)** en el navegador del anfitrión y envía la jugada calculada al servidor mediante `game:ai_move`; el servidor valida legalidad en `chess.js`, registra la jugada en `room.moves`, reinicia el timer 30 + 2 min y difunde `game:state` (disparando la animación de ~1 s). Si el anfitrión reconecta dentro de los 20 s de gracia y es turno de negras, el cliente retoma automáticamente el cálculo de Stockfish.
-6. **Fin de partida y análisis post-partida (`Stockfish` + `Gemini API`):**
+6. **Alerta de riesgo y vista fantasma de anticipación (exclusivo en `Agente IA + Normal`):**
+   - Comienza **desactivada** al iniciar la partida. El botón superior **«Alerta de riesgo»** en `GameScreen.tsx` aparece únicamente después de la primera jugada (`moveSeq >= 1`), desaparece al finalizar la partida (`status === 'finished'`), se resalta visualmente cuando está activo y puede activarse o desactivarse en cualquier momento.
+   - Cuando está activa y el jugador (`playerColor === 'w'`) intenta realizar una jugada legal:
+     1. Antes de enviarla al servidor, el Web Worker local de Stockfish evalúa brevemente la posición previa y resultante (`~300–500 ms` total, `Skill Level = 20`, `MultiPV = 3` sobre la posición resultante).
+     2. Solo si detecta un riesgo importante (**pérdida ≥ 150 cp**, pieza colgada o mate/jaque decisivo permitido al rival), intercepta la jugada y muestra un cuadro compacto con el texto **«¿Está seguro?»** y dos opciones:
+        - **«Confirmar mi jugada»:** envía `game:move` al servidor y la partida continúa con normalidad.
+        - **«Adivinar respuesta del rival»:** muestra una **vista fantasma** en `ChessBoard.tsx` (la jugada blanca queda pre-aplicada visualmente con pieza/casilla semitransparente, sin sugerencias legales) y permite al usuario mover la pieza negra que cree que responderá el rival:
+          - **Si acierta** la mejor respuesta de Stockfish o una equivalencia táctica cercana (`≤ 60 cp` de la mejor línea o mate equivalente): aviso breve, se descarta su jugada de riesgo y vuelve a la posición original para reintentar su turno.
+          - **Si no acierta:** aviso breve, se confirma automáticamente su jugada original en el servidor (`game:move`) y Stockfish ejecuta su respuesta real con la animación de ~1 s.
+     3. Si la jugada no presenta riesgo importante (o si el usuario desactiva el botón / ocurre un error local de evaluación), se envía de inmediato al servidor sin interrupción.
+7. **Reto corto / Posiciones temáticas (`themedPositions.ts`):**
+   - Catálogo curado de posiciones iniciales temáticas (`id`, `title`, `description`, `fen`), disponible tanto en `1 vs 1` como en `Agente IA`.
+   - El servidor valida estrictamente el `positionId` contra su catálogo curado y/o cualquier `initialFen` recibido mediante `chess.js` (FEN válido, ambos reyes presentes, turno inicial de Blancas `'w'` y partida no terminada), manteniendo la única fuente de verdad en RAM y cero base de datos.
+8. **Fin de partida y análisis post-partida (`Stockfish` + `Gemini API`):**
    - Al producirse jaque mate, ahogado, triple repetición, material insuficiente o tablas por regla de 50 jugadas, `status` pasa a `'finished'`, se bloquean jugadas adicionales, se difunde el aviso del sistema y se adjunta `moves` efímero para habilitar análisis.
    - En `status === 'finished'` aparece el botón **«Analizar partida»** junto a **«Terminar juego»** (anfitrión) o **«Salir de la partida»** (invitado humano), disponible para ambos jugadores en partidas humano vs. humano y para el anfitrión en partidas contra Stockfish, evaluando y reportando **exclusivamente las jugadas propias de su color** (Blancas `'w'` para el anfitrión, Negras `'b'` para el invitado).
    - **Etapa 1 (Cliente — Stockfish):** El Web Worker evalúa únicamente las posiciones necesarias para las jugadas de `playerColor` (`depth = 10`, `movetime = 180 ms` por posición, con indicador de progreso y cancelación) y extrae hasta **5 momentos críticos propios** (`move.color === playerColor`, nunca jugadas del oponente) por caída de centipeones (`inaccuracy`: `50–119 cp`, `mistake`: `120–249 cp`, `blunder`: `≥ 250 cp` o mate perdido/concedido) junto con la mejor jugada alternativa.

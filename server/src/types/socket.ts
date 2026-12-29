@@ -5,7 +5,16 @@ export type RoomStatus = 'waiting' | 'playing' | 'finished';
 export type PromotionPiece = 'q' | 'r' | 'b' | 'n';
 export type AiDifficulty = 'easy' | 'medium' | 'hard';
 export type OpponentType = 'human' | 'ai';
+export type GameMode = 'normal' | 'short_challenge';
 export type MistakeSeverity = 'inaccuracy' | 'mistake' | 'blunder';
+
+export interface RoomCreatePayload {
+  opponentType?: OpponentType;
+  aiDifficulty?: AiDifficulty;
+  gameMode?: GameMode;
+  positionId?: string;
+  initialFen?: string;
+}
 
 export type RoomErrorCode =
   | 'ROOM_NOT_FOUND'
@@ -49,6 +58,7 @@ export interface LastMoveInfo {
   color: PieceColor;
   piece: PieceType;
   promotion?: PromotionPiece;
+  captured?: boolean;
   castleRook?: {
     from: string;
     to: string;
@@ -118,6 +128,9 @@ export interface GameStatePayload {
   inCheck: boolean;
   opponentType: OpponentType;
   aiDifficulty?: AiDifficulty;
+  gameMode: GameMode;
+  positionId?: string;
+  positionTitle?: string;
   moveSeq: number;
   lastMove?: LastMoveInfo;
   moves?: RecordedMove[];
@@ -225,7 +238,12 @@ export interface RoomClosedPayload {
 }
 
 export interface ClientToServerEvents {
-  'room:create': (ack: (response: RoomCreateResponse) => void) => void;
+  'room:create': (
+    payloadOrAck:
+      | RoomCreatePayload
+      | ((response: RoomCreateResponse) => void),
+    ack?: (response: RoomCreateResponse) => void
+  ) => void;
   'room:join': (
     payload: { roomId: string },
     ack: (response: RoomJoinResponse) => void

@@ -4,10 +4,13 @@ import type {
   ClientToServerEvents,
   CriticalMomentInput,
   GameAnalyzePayload,
+  GameMode,
   GameMovePayload,
   MistakeSeverity,
+  OpponentType,
   PieceColor,
   PromotionPiece,
+  RoomCreatePayload,
   ServerToClientEvents,
 } from '../types/socket.js';
 import type { DisconnectOutcome, RoomManager } from '../rooms/roomManager.js';
@@ -21,12 +24,82 @@ type TypedSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
 
 const VALID_PROMOTIONS = new Set<PromotionPiece>(['q', 'r', 'b', 'n']);
 const VALID_AI_DIFFICULTIES = new Set<AiDifficulty>(['easy', 'medium', 'hard']);
+const VALID_OPPONENT_TYPES = new Set<OpponentType>(['human', 'ai']);
+const VALID_GAME_MODES = new Set<GameMode>(['normal', 'short_challenge']);
 const VALID_SEVERITIES = new Set<MistakeSeverity>([
   'inaccuracy',
   'mistake',
   'blunder',
 ]);
 const SQUARE_PATTERN = /^[a-h][1-8]$/;
+
+function parseCreateRoomPayload(
+  raw: unknown
+): { valid: true; payload?: RoomCreatePayload } | { valid: false } {
+  if (raw === undefined || raw === null) {
+    return { valid: true, payload: undefined };
+  }
+  if (typeof raw !== 'object') {
+    return { valid: false };
+  }
+
+  const candidate = raw as Record<string, unknown>;
+  const payload: RoomCreatePayload = {};
+
+  if (candidate.opponentType !== undefined) {
+    if (
+      typeof candidate.opponentType !== 'string' ||
+      !VALID_OPPONENT_TYPES.has(candidate.opponentType as OpponentType)
+    ) {
+      return { valid: false };
+    }
+    payload.opponentType = candidate.opponentType as OpponentType;
+  }
+
+  if (candidate.aiDifficulty !== undefined) {
+    if (
+      typeof candidate.aiDifficulty !== 'string' ||
+      !VALID_AI_DIFFICULTIES.has(candidate.aiDifficulty as AiDifficulty)
+    ) {
+      return { valid: false };
+    }
+    payload.aiDifficulty = candidate.aiDifficulty as AiDifficulty;
+  }
+
+  if (candidate.gameMode !== undefined) {
+    if (
+      typeof candidate.gameMode !== 'string' ||
+      !VALID_GAME_MODES.has(candidate.gameMode as GameMode)
+    ) {
+      return { valid: false };
+    }
+    payload.gameMode = candidate.gameMode as GameMode;
+  }
+
+  if (candidate.positionId !== undefined) {
+    if (
+      typeof candidate.positionId !== 'string' ||
+      !candidate.positionId.trim() ||
+      candidate.positionId.length > 64
+    ) {
+      return { valid: false };
+    }
+    payload.positionId = candidate.positionId.trim();
+  }
+
+  if (candidate.initialFen !== undefined) {
+    if (
+      typeof candidate.initialFen !== 'string' ||
+      !candidate.initialFen.trim() ||
+      candidate.initialFen.length > 128
+    ) {
+      return { valid: false };
+    }
+    payload.initialFen = candidate.initialFen.trim();
+  }
+
+  return { valid: true, payload };
+}
 
 function parseMovePayload(raw: unknown): GameMovePayload | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -196,9 +269,27 @@ export function registerSocketHandlers(
   roomManager: RoomManager
 ): void {
   io.on('connection', (socket) => {
-    socket.on('room:create', (ack) => {
+    socket.on('room:create', (rawPayloadOrAck, maybeAck) => {
+      const ack =
+        typeof rawPayloadOrAck === 'function' ? rawPayloadOrAck : maybeAck;
+      const rawPayload =
+        typeof rawPayloadOrAck === 'function' ? undefined : rawPayloadOrAck;
+
+      const parsed = parseCreateRoomPayload(rawPayload);
+      if (!parsed.valid) {
+        if (typeof ack === 'function') {
+          ack({
+            ok: false,
+            code: 'INVALID_PAYLOAD',
+            message: 'Configuración de partida inválida.',
+          });
+        }
+        return;
+      }
+
       const { response, previousDisconnect } = roomManager.createRoom(
-        socket.id
+        socket.id,
+        parsed.payload
       );
 
       if (previousDisconnect) {

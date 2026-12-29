@@ -22,6 +22,18 @@ export interface ChessBoardReplaySpec {
   triggerKey: number;
 }
 
+export interface ChessBoardGhostPreview {
+  fenAfterCandidate: string;
+  from: string;
+  to: string;
+  allowOpponentGuess: boolean;
+  onGuessMove: (
+    from: string,
+    to: string,
+    promotion?: PromotionPiece
+  ) => void;
+}
+
 interface ChessBoardProps {
   fen: string;
   moveSeq?: number;
@@ -30,6 +42,7 @@ interface ChessBoardProps {
   canMove?: boolean;
   interactive?: boolean;
   replay?: ChessBoardReplaySpec | null;
+  ghostPreview?: ChessBoardGhostPreview | null;
   className?: string;
   onMove?: (from: string, to: string, promotion?: PromotionPiece) => void;
 }
@@ -153,6 +166,7 @@ export function ChessBoard({
   canMove = false,
   interactive = true,
   replay = null,
+  ghostPreview = null,
   className = 'max-w-[min(88vw,560px)]',
   onMove,
 }: ChessBoardProps) {
@@ -169,7 +183,23 @@ export function ChessBoard({
   const animCleanupRef = useRef<(() => void) | null>(null);
 
   lastMoveRef.current = lastMove;
-  const isInteractive = interactive && Boolean(canMove) && Boolean(onMove);
+  const isGuessingReply = Boolean(
+    interactive && ghostPreview?.allowOpponentGuess
+  );
+  const activeMoveColor: PieceColor = isGuessingReply
+    ? playerColor === 'w'
+      ? 'b'
+      : 'w'
+    : playerColor;
+  const effectiveOnMove = isGuessingReply
+    ? ghostPreview?.onGuessMove
+    : onMove;
+  const isInteractive = Boolean(
+    interactive &&
+      (ghostPreview
+        ? ghostPreview.allowOpponentGuess && Boolean(effectiveOnMove)
+        : canMove && Boolean(effectiveOnMove))
+  );
 
   const [selectedSquare, setSelectedSquare] = useState<string | null>(null);
   const [ghostPiece, setGhostPiece] = useState<GhostPieceState | null>(null);
@@ -186,7 +216,7 @@ export function ChessBoard({
     setGhostPiece(null);
     setSelectedSquare(null);
     setPendingPromotion(null);
-  }, [fen, isInteractive]);
+  }, [fen, ghostPreview?.fenAfterCandidate, isInteractive]);
 
   const runMoveAnimation = useCallback(
     (prevFen: string, nextFen: string, move: LastMoveInfo) => {
@@ -343,9 +373,15 @@ export function ChessBoard({
     };
   }, [interactive, runMoveAnimation]);
 
-  const baseFen = !interactive && replay ? replay.fenAfter : fen;
+  const baseFen = !interactive && replay
+    ? replay.fenAfter
+    : ghostPreview
+      ? ghostPreview.fenAfterCandidate
+      : fen;
   const renderedFen =
-    animState && (animState.phase === 'highlight' || animState.phase === 'slide')
+    !ghostPreview &&
+    animState &&
+    (animState.phase === 'highlight' || animState.phase === 'slide')
       ? animState.prevFen
       : baseFen;
 
@@ -381,13 +417,13 @@ export function ChessBoard({
   }, [renderedFen, playerColor]);
 
   function attemptMove(from: string, to: string) {
-    if (!isInteractive || !onMove || from === to) {
+    if (!isInteractive || !effectiveOnMove || from === to) {
       setSelectedSquare(null);
       return;
     }
 
     const movingPiece = pieceMap.get(from) ?? null;
-    if (!movingPiece || movingPiece.color !== playerColor) {
+    if (!movingPiece || movingPiece.color !== activeMoveColor) {
       setSelectedSquare(null);
       return;
     }
@@ -399,7 +435,7 @@ export function ChessBoard({
     }
 
     setSelectedSquare(null);
-    onMove(from, to);
+    effectiveOnMove(from, to);
   }
 
   function handleSquareTap(square: string) {
@@ -408,7 +444,7 @@ export function ChessBoard({
     const clickedPiece = pieceMap.get(square) ?? null;
 
     if (!selectedSquare) {
-      if (clickedPiece && clickedPiece.color === playerColor) {
+      if (clickedPiece && clickedPiece.color === activeMoveColor) {
         setSelectedSquare(square);
       }
       return;
@@ -419,7 +455,7 @@ export function ChessBoard({
       return;
     }
 
-    if (clickedPiece && clickedPiece.color === playerColor) {
+    if (clickedPiece && clickedPiece.color === activeMoveColor) {
       setSelectedSquare(square);
       return;
     }
@@ -461,7 +497,7 @@ export function ChessBoard({
     if (!square) return;
 
     const piece = pieceMap.get(square) ?? null;
-    if (!piece || piece.color !== playerColor) {
+    if (!piece || piece.color !== activeMoveColor) {
       handleSquareTap(square);
       return;
     }
@@ -598,11 +634,17 @@ export function ChessBoard({
             animState?.phase === 'slide' &&
             (animState.move.from === square ||
               animState.move.castleRook?.from === square);
+          const isGhostOrigin = Boolean(
+            ghostPreview && ghostPreview.from === square
+          );
+          const isGhostDest = Boolean(
+            ghostPreview && ghostPreview.to === square
+          );
           const isMovablePiece = Boolean(
             isInteractive &&
               (!animState || animState.phase === 'settle') &&
               piece &&
-              piece.color === playerColor
+              piece.color === activeMoveColor
           );
 
           return (
@@ -621,12 +663,20 @@ export function ChessBoard({
                   ? 'ring-2 ring-inset ring-amber-400/60 transition-shadow duration-200'
                   : ''
               } ${
+                isGhostOrigin
+                  ? 'ring-2 ring-inset ring-amber-400/50'
+                  : ''
+              } ${
+                isGhostDest
+                  ? 'ring-2 ring-inset ring-amber-400/80'
+                  : ''
+              } ${
                 isMovablePiece
                   ? 'cursor-grab active:cursor-grabbing'
                   : 'cursor-default'
               }`}
             >
-              {isAnimHighlightOrigin && (
+              {(isAnimHighlightOrigin || isGhostOrigin) && (
                 <div
                   aria-hidden="true"
                   className="pointer-events-none absolute inset-0 bg-amber-400/20"
@@ -636,7 +686,11 @@ export function ChessBoard({
               {piece && !isHiddenDuringSlide && (
                 <div
                   className={`h-full w-full transition-transform duration-200 ${
-                    isDraggingOrigin ? 'opacity-25' : 'opacity-100'
+                    isDraggingOrigin
+                      ? 'opacity-25'
+                      : isGhostDest
+                        ? 'opacity-60'
+                        : 'opacity-100'
                   } ${isAnimHighlightOrigin ? 'scale-105' : ''}`}
                 >
                   <ChessPieceSvg type={piece.type} color={piece.color} />
@@ -710,11 +764,11 @@ export function ChessBoard({
         </div>
       )}
 
-      {isInteractive && pendingPromotion && onMove && (
+      {isInteractive && pendingPromotion && effectiveOnMove && (
         <PromotionModal
-          color={playerColor}
+          color={activeMoveColor}
           onSelect={(piece) => {
-            onMove(pendingPromotion.from, pendingPromotion.to, piece);
+            effectiveOnMove(pendingPromotion.from, pendingPromotion.to, piece);
             setPendingPromotion(null);
           }}
           onCancel={() => setPendingPromotion(null)}

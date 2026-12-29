@@ -11,10 +11,25 @@ import {
   AnalysisModal,
   type AnalysisProgressState,
 } from './AnalysisModal';
-import { AppLogo } from './AppLogo';
-import { ChessBoard } from './ChessBoard';
+import {
+  ChessBoard,
+  type ChessBoardGhostPreview,
+} from './ChessBoard';
 import { InviteModal } from './InviteModal';
 import { SystemNotice } from './SystemNotice';
+
+export interface RiskPromptState {
+  phase: 'confirm' | 'guess_reply';
+  candidate: {
+    from: string;
+    to: string;
+    promotion?: PromotionPiece;
+  };
+  fenBefore: string;
+  fenAfterCandidate: string;
+  bestReplyUci: string;
+  acceptableReplies: string[];
+}
 
 interface GameScreenProps {
   roomId: string;
@@ -26,7 +41,9 @@ interface GameScreenProps {
   isReconnecting: boolean;
   isOpponentReconnecting: boolean;
   isAiThinking: boolean;
-  isInvitingAi: boolean;
+  riskAlertEnabled: boolean;
+  isEvaluatingRisk: boolean;
+  riskPrompt: RiskPromptState | null;
   showInviteModal: boolean;
   showAnalysisModal: boolean;
   analysisProgress: AnalysisProgressState | null;
@@ -35,19 +52,20 @@ interface GameScreenProps {
   analysisError: string | null;
   onOpenInviteModal: () => void;
   onCloseInviteModal: () => void;
-  onInviteAi: (difficulty: AiDifficulty) => Promise<boolean>;
+  onToggleRiskAlert: () => void;
+  onConfirmRiskyMove: () => void;
+  onStartGuessReply: () => void;
+  onSubmitReplyGuess: (
+    from: string,
+    to: string,
+    promotion?: PromotionPiece
+  ) => void;
   onAnalyzeGame: () => void;
   onCloseAnalysisModal: () => void;
   onMove: (from: string, to: string, promotion?: PromotionPiece) => void;
   onEndGame: () => void;
   onLeaveGame: () => void;
 }
-
-const AI_DIFFICULTY_OPTIONS: Array<{ value: AiDifficulty; label: string }> = [
-  { value: 'easy', label: 'Fácil' },
-  { value: 'medium', label: 'Medio' },
-  { value: 'hard', label: 'Difícil' },
-];
 
 const DIFFICULTY_LABELS: Record<AiDifficulty, string> = {
   easy: 'Fácil',
@@ -71,7 +89,9 @@ export function GameScreen({
   isReconnecting,
   isOpponentReconnecting,
   isAiThinking,
-  isInvitingAi,
+  riskAlertEnabled,
+  isEvaluatingRisk,
+  riskPrompt,
   showInviteModal,
   showAnalysisModal,
   analysisProgress,
@@ -80,7 +100,10 @@ export function GameScreen({
   analysisError,
   onOpenInviteModal,
   onCloseInviteModal,
-  onInviteAi,
+  onToggleRiskAlert,
+  onConfirmRiskyMove,
+  onStartGuessReply,
+  onSubmitReplyGuess,
   onAnalyzeGame,
   onCloseAnalysisModal,
   onMove,
@@ -88,9 +111,6 @@ export function GameScreen({
   onLeaveGame,
 }: GameScreenProps) {
   const [confirmingExit, setConfirmingExit] = useState(false);
-  const [showAiPanel, setShowAiPanel] = useState(false);
-  const [selectedDifficulty, setSelectedDifficulty] =
-    useState<AiDifficulty>('medium');
   const confirmTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -101,23 +121,35 @@ export function GameScreen({
     };
   }, []);
 
-  useEffect(() => {
-    if (gameState.status !== 'waiting') {
-      setShowAiPanel(false);
-    }
-  }, [gameState.status]);
-
   const inviteUrl = `${window.location.origin}/sala/${roomId}`;
+
+  const showInviteLinkButton =
+    role === 'host' &&
+    gameState.opponentType === 'human' &&
+    gameState.status === 'waiting';
+
+  const showRiskAlertButton =
+    role === 'host' &&
+    gameState.opponentType === 'ai' &&
+    gameState.gameMode === 'normal' &&
+    gameState.moveSeq >= 1 &&
+    gameState.status === 'playing';
+
   const canMove =
     !isReconnecting &&
     !isOpponentReconnecting &&
     !isAiThinking &&
+    !isEvaluatingRisk &&
+    !riskPrompt &&
     gameState.status === 'playing' &&
     gameState.turn === color;
 
   const turnLabel = (() => {
     if (isReconnecting) return 'Reconectando...';
     if (isOpponentReconnecting) return 'Esperando reconexión';
+    if (isEvaluatingRisk) return 'Evaluando jugada...';
+    if (riskPrompt?.phase === 'confirm') return '¿Está seguro?';
+    if (riskPrompt?.phase === 'guess_reply') return 'Adivina la respuesta';
     if (isAiThinking) return 'IA pensando...';
     if (gameState.status === 'waiting') return 'Esperando oponente';
     if (gameState.status === 'finished') return 'Partida finalizada';
@@ -143,11 +175,23 @@ export function GameScreen({
         ? {
             message: systemNotice,
             tone:
-              gameState.inCheck || isOpponentReconnecting
+              gameState.inCheck ||
+              isOpponentReconnecting ||
+              riskPrompt !== null
                 ? ('warning' as const)
                 : ('info' as const),
           }
         : null;
+
+  const ghostPreview: ChessBoardGhostPreview | null = riskPrompt
+    ? {
+        fenAfterCandidate: riskPrompt.fenAfterCandidate,
+        from: riskPrompt.candidate.from,
+        to: riskPrompt.candidate.to,
+        allowOpponentGuess: riskPrompt.phase === 'guess_reply',
+        onGuessMove: onSubmitReplyGuess,
+      }
+    : null;
 
   function resetConfirm() {
     setConfirmingExit(false);
@@ -178,13 +222,6 @@ export function GameScreen({
     }
   }
 
-  async function handleConfirmInviteAi() {
-    const ok = await onInviteAi(selectedDifficulty);
-    if (ok) {
-      setShowAiPanel(false);
-    }
-  }
-
   const exitLabel =
     role === 'host'
       ? confirmingExit
@@ -202,94 +239,69 @@ export function GameScreen({
     <main className="flex min-h-full flex-col items-center justify-center px-4 py-6">
       <div className="flex w-full max-w-[min(88vw,560px)] flex-col items-center gap-4">
         <header className="flex w-full flex-wrap items-center justify-between gap-2 text-sm">
-          <div className="flex items-center gap-2 text-zinc-400">
-            <AppLogo className="h-6 w-6 shrink-0" />
+          <div className="flex flex-wrap items-center gap-2 text-zinc-400">
             <span>{roleSummary}</span>
+            {gameState.gameMode === 'short_challenge' &&
+              gameState.positionTitle && (
+                <span className="rounded-md border border-zinc-800 bg-zinc-900/90 px-2 py-0.5 text-[11px] text-zinc-300">
+                  {gameState.positionTitle}
+                </span>
+              )}
           </div>
 
           <div className="flex items-center gap-2">
-            {role === 'host' && gameState.status === 'waiting' && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowAiPanel(false);
-                    onOpenInviteModal();
-                  }}
-                  className="rounded-lg border border-zinc-700 px-3 py-1 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-zinc-900"
-                >
-                  Enlace
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowAiPanel((current) => !current)}
-                  aria-expanded={showAiPanel}
-                  className={`rounded-lg border px-3 py-1 text-xs font-medium transition ${
-                    showAiPanel
-                      ? 'border-zinc-400 bg-zinc-800 text-zinc-100'
-                      : 'border-zinc-700 text-zinc-200 hover:border-zinc-500 hover:bg-zinc-900'
-                  }`}
-                >
-                  Invitar IA
-                </button>
-              </>
+            {showInviteLinkButton && (
+              <button
+                type="button"
+                onClick={onOpenInviteModal}
+                className="rounded-lg border border-zinc-700 px-3 py-1 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-zinc-900"
+              >
+                Enlace
+              </button>
             )}
+
+            {showRiskAlertButton && (
+              <button
+                type="button"
+                onClick={onToggleRiskAlert}
+                aria-pressed={riskAlertEnabled}
+                className={`rounded-lg border px-3 py-1 text-xs font-medium transition ${
+                  riskAlertEnabled
+                    ? 'border-amber-400/80 bg-amber-500/20 text-amber-100 shadow-sm hover:bg-amber-500/30'
+                    : 'border-zinc-700 text-zinc-300 hover:border-zinc-500 hover:bg-zinc-900 hover:text-zinc-100'
+                }`}
+              >
+                Alerta de riesgo
+              </button>
+            )}
+
             <span className="font-medium text-zinc-100">{turnLabel}</span>
           </div>
         </header>
 
-        {role === 'host' && gameState.status === 'waiting' && showAiPanel && (
+        {riskPrompt?.phase === 'confirm' && (
           <section
-            aria-label="Seleccionar nivel de IA"
-            className="w-full rounded-xl border border-zinc-800 bg-zinc-900/95 p-4"
+            role="alertdialog"
+            aria-label="Confirmar jugada de riesgo"
+            className="w-full rounded-xl border border-amber-500/50 bg-zinc-900/95 px-4 py-3 shadow-lg"
           >
-            <fieldset disabled={isInvitingAi}>
-              <legend className="text-xs font-medium text-zinc-300">
-                Nivel del agente IA
-              </legend>
-              <div className="mt-3 grid grid-cols-3 gap-2">
-                {AI_DIFFICULTY_OPTIONS.map(({ value, label }) => {
-                  const checked = selectedDifficulty === value;
-                  return (
-                    <label
-                      key={value}
-                      className={`flex cursor-pointer items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition ${
-                        checked
-                          ? 'border-zinc-300 bg-zinc-800 text-zinc-100'
-                          : 'border-zinc-700 bg-zinc-950/60 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200'
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="ai-difficulty"
-                        value={value}
-                        checked={checked}
-                        onChange={() => setSelectedDifficulty(value)}
-                        className="accent-zinc-100"
-                      />
-                      <span>{label}</span>
-                    </label>
-                  );
-                })}
-              </div>
-            </fieldset>
-
-            <div className="mt-3 flex justify-end gap-2">
+            <p className="text-center text-sm font-medium text-amber-100">
+              ¿Está seguro?
+            </p>
+            <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
               <button
                 type="button"
-                onClick={() => setShowAiPanel(false)}
-                disabled={isInvitingAi}
-                className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-400 transition hover:border-zinc-500 hover:text-zinc-200 disabled:opacity-50"
+                onClick={onConfirmRiskyMove}
+                className="rounded-lg border border-zinc-700 bg-zinc-950/70 px-3 py-2 text-xs font-medium text-zinc-100 transition hover:border-zinc-500 hover:bg-zinc-800"
               >
-                Cancelar
+                Confirmar mi jugada
               </button>
               <button
                 type="button"
-                onClick={() => void handleConfirmInviteAi()}
-                disabled={isInvitingAi}
-                className="rounded-lg bg-zinc-100 px-3.5 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-white disabled:opacity-60"
+                onClick={onStartGuessReply}
+                className="rounded-lg border border-amber-500/60 bg-amber-500/20 px-3 py-2 text-xs font-medium text-amber-100 transition hover:bg-amber-500/30"
               >
-                {isInvitingAi ? 'Iniciando...' : 'Jugar contra IA'}
+                Adivinar respuesta del rival
               </button>
             </div>
           </section>
@@ -308,6 +320,7 @@ export function GameScreen({
           lastMove={gameState.lastMove}
           playerColor={color}
           canMove={canMove}
+          ghostPreview={ghostPreview}
           onMove={onMove}
         />
 
@@ -337,9 +350,11 @@ export function GameScreen({
         </footer>
       </div>
 
-      {role === 'host' && showInviteModal && (
-        <InviteModal inviteUrl={inviteUrl} onClose={onCloseInviteModal} />
-      )}
+      {role === 'host' &&
+        gameState.opponentType === 'human' &&
+        showInviteModal && (
+          <InviteModal inviteUrl={inviteUrl} onClose={onCloseInviteModal} />
+        )}
 
       <AnalysisModal
         isOpen={showAnalysisModal}

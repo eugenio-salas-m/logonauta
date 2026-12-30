@@ -8,7 +8,7 @@ Este documento describe la arquitectura real implementada en el repositorio de *
 
 Logonauta es una aplicación web full-stack en TypeScript de ajedrez en tiempo real **sin distracciones**:
 
-- **Estado volátil en RAM:** Toda la lógica de salas, tableros (`chess.js`), tokens efímeros de reconexión y temporizadores vive exclusivamente en memoria del proceso Node.js (`server/src/rooms/roomManager.ts`). No existe base de datos ni capa de autenticación.
+- **Estado volátil en RAM:** Toda la lógica de salas de Ajedrez (`server/src/rooms/roomManager.ts`) y de duelos Sudoku (`server/src/rooms/sudokuRoomManager.ts`), tableros (`chess.js` y `sudokuGenerator.ts`), tokens efímeros de reconexión y temporizadores vive exclusivamente en memoria del proceso Node.js bajo un tope global compartido (`MAX_ACTIVE_ROOMS`). No existe base de datos ni capa de autenticación. El Modo Solitario de Sudoku corre 100 % offline en el cliente sin tocar el servidor.
 - **Monolito desplegable en un único puerto:** En producción, el servidor Express (`server/src/index.ts`) sirve tanto los archivos estáticos compilados del cliente (`/client/dist`) con fallback SPA como el servidor WebSocket de Socket.io y los endpoints HTTP auxiliares (`/health`, `/api/rooms/beacon-exit`) sobre el mismo puerto (`PORT`, por defecto `8080`).
 
 ```mermaid
@@ -23,7 +23,7 @@ flowchart LR
     subgraph CR_Container["Contenedor Node 22 Alpine (:8080)"]
         EX["Express (Estáticos + /stockfish WASM + SPA + /health + /api)"]
         IO["Socket.io Server"]
-        RM["RoomManager (Map en RAM + chess.js + moves efímeros + Timers)"]
+        RM["RoomManager (Ajedrez RAM) + SudokuRoomManager (Duelo RAM)"]
         AN["GeminiAnalyzer (fetch nativo + AbortController)"]
         LOG["Logger JSON (stdout -> Cloud Logging)"]
     end
@@ -51,7 +51,8 @@ flowchart LR
 - **Audio minimalista con muestras reales + respaldo sintético:** `client/src/services/chessAudio.ts` precarga en segundo plano (al desbloquear el `AudioContext` en el primer gesto móvil) micro-muestras reales de madera en `client/public/audio/*.mp3` (`move.mp3`, `capture.mp3`, `castle.mp3`, `check.mp3`, `promotion.mp3`, `game-end.mp3`) vía `fetch` + `decodeAudioData` y las reproduce con `AudioBufferSourceNode` (`playbackRate` `0.97–1.03`), conservando la síntesis nativa Web Audio API como respaldo automático si alguna muestra aún no está cargada o no está presente.
 - **Posiciones temáticas (Reto corto):** Catálogo estático curado en `client/src/data/themedPositions.ts` con validación estricta en `server/src/data/themedPositions.ts` (`chess.js`), sin base de datos ni persistencia.
 - **Navegación modular e intro en cliente (`IntroAnimation.tsx`, `HomeScreen.tsx`):** Pantalla de entrada animada con SVG puro y CSS `@keyframes` (0 dependencias externas, 0 KB extra en Workbox) sobre fondo negro (`#000000`), ejecutada una sola vez por sesión mediante `sessionStorage` (`logonauta_intro_seen`), dando paso al hub de 5 módulos (*Jugar*, *Leer*, *Aprender*, *Crear*, *Enseñar*) antes del flujo de salas.
-- **Ruteo:** History API nativa (`/`, `/sala/:roomId`) gestionada en `client/src/hooks/useChessRoom.ts` (sin router externo, para mantener la instancia del socket viva durante la transición de `/` a `/sala/:roomId`).
+- **Módulo Sudoku (TypeScript puro, 0 dependencias extra):** Generador y validador determinista de solución única (`client/src/services/sudokuGenerator.ts` y `server/src/sudoku/sudokuGenerator.ts`) en 3 dificultades (*Fácil*, *Medio*, *Difícil*). El Modo Solitario corre 100 % offline en el navegador; el Modo Duelo 1 vs 1 usa Socket.io en RAM sobre `/sudoku/:roomId`.
+- **Ruteo:** History API nativa (`/`, `/sala/:roomId` para Ajedrez y `/sudoku/:roomId` para Duelo Sudoku) gestionada en los hooks de cliente (`useChessRoom.ts` y `useSudokuRoom.ts`, sin router externo, preservando el socket vivo durante la transición y reutilizando el fallback SPA con `no-cache, no-store, must-revalidate`).
 
 ### Backend (`/server`)
 - **Runtime:** Node.js 22 (ESM, `"type": "module"`)
@@ -86,22 +87,31 @@ Logonauta/
 │       ├── services/
 │       │   ├── socket.ts             # Cliente Socket.io con reconexión controlada
 │       │   ├── chessAudio.ts         # Reproductor Web Audio API (/audio/*.mp3 + respaldo sintético)
-│       │   └── stockfishEngine.ts    # Wrapper UCI de Web Worker Stockfish WASM (juego, alerta riesgo y análisis)
-│       ├── hooks/useChessRoom.ts     # Estado de sala, Stockfish, Alerta de riesgo, audio, análisis y reconexión
+│       │   ├── stockfishEngine.ts    # Wrapper UCI de Web Worker Stockfish WASM (juego, alerta riesgo y análisis)
+│       │   └── sudokuGenerator.ts    # Generador/validador Sudoku solución única en TS puro (Solitario offline)
+│       ├── hooks/
+│       │   ├── useChessRoom.ts       # Estado de sala Ajedrez, Stockfish, Alerta de riesgo, audio y análisis
+│       │   └── useSudokuRoom.ts      # Estado de duelo Sudoku (/sudoku/:roomId), gracia 20 s, progreso y revancha
 │       └── components/               # IntroAnimation, HomeScreen, NewGameModal, GameScreen, ChessBoard,
-│                                     # ChessPieceSvg, AppLogo, InviteModal, PromotionModal, AnalysisModal, SystemNotice
+│                                     # ChessPieceSvg, AppLogo, InviteModal, PromotionModal, AnalysisModal,
+│                                     # SudokuModeModal, SudokuBoard, SudokuScreen, SystemNotice
 └── server/
     ├── package.json
     ├── tsconfig.json
     └── src/
         ├── index.ts                  # Express, Cache-Control, MIME WASM, Socket.io, /health, beacon-exit, SIGTERM
         ├── config.ts                 # Variables de entorno y defaults (incl. Gemini API)
-        ├── types/socket.ts           # Contratos tipados de Socket.io
+        ├── types/socket.ts           # Contratos tipados de Socket.io (Ajedrez + Sudoku)
         ├── data/themedPositions.ts   # Catálogo curado y validación estricta de FEN inicial (Reto corto)
+        ├── sudoku/sudokuGenerator.ts # Generador/validador Sudoku solución única en TS puro (Duelo 1 vs 1)
         ├── utils/logger.ts           # Logger JSON en una línea por stdout (Cloud Logging)
         ├── ai/geminiAnalyzer.ts      # Analizador post-partida con Gemini API (JSON estructurado en español)
-        ├── rooms/roomManager.ts      # Estado en RAM, moves efímeros, timers 30+2 min, gracia 20 s y game:analyze
-        └── socket/registerHandlers.ts # Validación defensiva y wiring de eventos Socket.io
+        ├── rooms/
+        │   ├── roomManager.ts        # Salas Ajedrez en RAM, moves efímeros, timers 30+2 min, gracia 20 s
+        │   └── sudokuRoomManager.ts  # Salas Duelo Sudoku en RAM, progreso, validación, revancha, timers 30+2 min y gracia 20 s
+        └── socket/
+            ├── registerHandlers.ts       # Validación defensiva y wiring Socket.io (Ajedrez + disconnect global)
+            └── registerSudokuHandlers.ts # Validación defensiva y wiring Socket.io (Sudoku Duelo 1 vs 1)
 ```
 
 ---

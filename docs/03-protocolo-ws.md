@@ -213,5 +213,56 @@ export interface GameStatePayload {
 
 | Método y ruta | Body / Respuesta | Propósito |
 | :--- | :--- | :--- |
-| `GET /health` | `200 OK` `{ "status": "ok", "activeRooms": number }` | Healthcheck para Cloud Run y monitoreo (`Cache-Control: no-cache, no-store, must-revalidate`). |
-| `POST /api/rooms/beacon-exit` | Body JSON o `text/plain` (máx. `1kb`): `{ "roomId": string, "token": string }` → `204 No Content` | Receptor de `navigator.sendBeacon()` al dispararse `pagehide` (`!event.persisted`). Destruye la sala al instante si `token` corresponde al anfitrión o libera el asiento al instante si corresponde al invitado. |
+| `GET /health` | `200 OK` `{ "status": "ok", "activeRooms": number }` | Healthcheck para Cloud Run y monitoreo (`Cache-Control: no-cache, no-store, must-revalidate`). `activeRooms` suma salas activas de Ajedrez + Duelo Sudoku. |
+| `POST /api/rooms/beacon-exit` | Body JSON o `text/plain` (máx. `1kb`): `{ "roomId": string, "token": string }` → `204 No Content` | Receptor de `navigator.sendBeacon()` al dispararse `pagehide` (`!event.persisted`) tanto para salas de Ajedrez como de Duelo Sudoku. Destruye la sala al instante si `token` corresponde al anfitrión o libera el asiento al instante si corresponde al invitado. |
+
+---
+
+## 7. Eventos Socket.io del Módulo Sudoku (Duelo 1 vs 1)
+
+Contratos tipados definidos simétricamente en `server/src/types/socket.ts` y `client/src/types/socket.ts`.
+
+### Eventos Cliente → Servidor (Sudoku)
+
+| Evento | Payload entrada | Respuesta `ack` | Efectos y validaciones |
+| :--- | :--- | :--- | :--- |
+| `sudoku:create` | `{ difficulty: 'easy' \| 'medium' \| 'hard' }` | `SudokuCreateResponse` | Valida dificultad (`INVALID_PAYLOAD`) y tope global `MAX_ACTIVE_ROOMS` (`SERVER_BUSY`). Abandona sala previa si el socket estaba en otra. Crea sala Sudoku en `status: 'waiting'` (tablero `null` hasta que llegue el invitado), inicia timer `30+2 min` y devuelve `{ ok: true, roomId, role: 'host', reconnectToken, state }`. |
+| `sudoku:join` | `{ roomId: string }` | `SudokuJoinResponse` | Valida formato y existencia (`ROOM_NOT_FOUND`), rechaza al anfitrión o terceros (`ROOM_FULL`, incluso durante los 20 s de gracia). Al unirse el invitado, genera un tablero único de `room.difficulty`, pasa a `status: 'playing'`, reinicia el progreso inicial al conteo de pistas del tablero (`pistasIniciales/81`), devuelve `state` + `inactivityWarning` en `ack` y emite `sudoku:start` simultáneamente a ambos jugadores. |
+| `sudoku:reconnect` | `{ roomId: string, token: string }` | `SudokuReconnectResponse` | Valida `roomId` y `token` con `crypto.timingSafeEqual` (`INVALID_TOKEN`). Cancela el timer de gracia de 20 s, reemplaza socket antiguo si seguía abierto, reincorpora a la sala, emite `sudoku:opponent_reconnected` al rival y devuelve estado + `inactivityWarning`. |
+| `sudoku:progress` | `{ roomId: string, filledCount: number }` | *(sin ack)* | Valida pertenencia y `status === 'playing'`. Acota `filledCount` a entero en `[0, 81]` (celdas llenas totales sobre 81), reinicia timer `30+2 min` y emite `sudoku:opponent_progress` (`{ filledCount }`) únicamente al rival sin exponer dígitos del tablero. |
+| `sudoku:submit` | `{ roomId: string, grid: number[] }` | `SudokuSubmitResponse` | Valida arreglo de 81 enteros `1–9`, inmutabilidad de pistas fijas y validez Sudoku en servidor. Si es correcta y la sala sigue en `playing`: declara ganador (`host` o `guest`), pasa a `status: 'finished'`, actualiza progreso a `81/81` y emite `sudoku:finished` a ambos. Si tiene errores: responde `{ ok: true, valid: false, message }` solo al remitente sin revelar celdas erróneas. |
+| `sudoku:rematch_request` | `{ roomId: string }` | `SudokuRematchResponse` | Solo en `status === 'finished'` con ambos jugadores conectados (`WAITING_FOR_OPPONENT` si falta rival). Si solo uno lo solicitó, marca su flag y emite `sudoku:rematch_offered` al rival (`status: 'waiting_rival'`). Cuando ambos aceptan, genera un nuevo tablero con la misma dificultad, reinicia progreso (`pistasIniciales/81`) y revancha, pasa a `status: 'playing'`, reinicia timer `30+2 min` y emite `sudoku:start` a ambos (`status: 'restarted'`). |
+| `sudoku:leave` | `{ roomId: string }` | `RoomLeaveResponse` *(opcional)* | Exclusivo del invitado (`FORBIDDEN` si no es invitado). Libera el asiento, cancela revancha pendiente, sale de la sala y emite `sudoku:opponent_left` al anfitrión. |
+| `sudoku:end` | `{ roomId: string }` | *(sin ack)* | Exclusivo del anfitrión. Destruye la sala (`ENDED_BY_HOST`), limpia los 4 timers, emite `sudoku:closed` a ambos y expulsa los sockets. |
+
+### Eventos Servidor → Cliente (Sudoku)
+
+| Evento | Payload | Comportamiento en el cliente (`useSudokuRoom.ts`) |
+| :--- | :--- | :--- |
+| `sudoku:start` | `{ puzzle: number[], difficulty: SudokuDifficulty, round: number, initialFilledCount: number, status: 'playing', notice: string }` | Cierra `InviteModal`, carga el tablero inicial, limpia notas locales, reinicia progreso propio y rival a `initialFilledCount/81`, limpia estado de revancha y muestra `notice`. |
+| `sudoku:opponent_progress` | `{ filledCount: number }` | Actualiza el indicador discreto `Rival: X/81`. |
+| `sudoku:finished` | `{ winner: PlayerRole, reason: 'solved', notice: string }` | Bloquea el tablero, marca resultado y habilita botones **«Revancha»** y **«Salir»**. |
+| `sudoku:rematch_offered` | `{ notice: string }` | Marca `rivalRequestedRematch = true` y muestra aviso discreto *«Tu rival pide revancha»*. |
+| `sudoku:opponent_reconnecting` | `{ notice: string }` | Activa indicador de reconexión del rival durante ventana de gracia de 20 s. |
+| `sudoku:opponent_reconnected` | `{ notice: string }` | Limpia indicador de reconexión del rival y muestra `notice`. |
+| `sudoku:opponent_left` | `{ status: RoomStatus, notice: string }` | Limpia estado de revancha, actualiza estado y muestra `notice`. |
+| `sudoku:inactivity_warning` | `InactivityWarningPayload` | Inicia cuenta regresiva de 2 min en el banner del sistema. |
+| `sudoku:closed` | `RoomClosedPayload` | Desconecta socket, limpia estado local, redirige a `/` y muestra `notice`. |
+
+### Estructuras de datos de Sudoku
+```ts
+export type SudokuDifficulty = 'easy' | 'medium' | 'hard';
+
+export interface SudokuStatePayload {
+  difficulty: SudokuDifficulty;
+  status: RoomStatus;
+  round: number;
+  puzzle: number[] | null;
+  myFilledCount: number;
+  opponentFilledCount: number;
+  winner?: PlayerRole;
+  rematchRequestedByMe: boolean;
+  rematchRequestedByOpponent: boolean;
+  notice?: string;
+}
+```

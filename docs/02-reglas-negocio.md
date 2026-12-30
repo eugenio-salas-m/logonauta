@@ -21,11 +21,11 @@ Este documento especifica el comportamiento funcional exacto implementado en `se
      5. Pausa final de ~1.4 s con el logo ensamblado y las 3 palabras debajo (apiladas en columna en móvil `< sm` y en fila horizontal en `sm:+`), seguida de un desvanecimiento suave hacia el Home.
    - **Home principal (`HomeScreen.tsx`):** Muestra `SystemNotice` si corresponde, el texto **«¿Qué quieres hacer?»** y 5 botones minimalistas de texto con la estética sobria del botón de ajedrez: **Jugar**, **Leer**, **Aprender**, **Crear** y **Enseñar** (apilados en una columna cómoda en móvil `< sm` y distribuidos en fila en `sm:+`).
    - **Índices de módulos (con botón discreto «Volver» al Home):**
-     - **Jugar:** Muestra el botón del Caballo blanco (`ChessPieceSvg` `type="n"`, `aria-label="Ajedrez"`) con la etiqueta pequeña **«Ajedrez»** debajo. Al pulsarlo (desbloqueando `AudioContext` en iOS/Android), abre `NewGameModal.tsx` con dos secciones de dos opciones (**Tipo de oponente:** `1 vs 1` / `Agente IA` con niveles *Fácil*, *Medio*, *Difícil*; **Modo de juego:** `Normal` / `Reto corto` con posiciones temáticas curadas de `themedPositions.ts`).
+     - **Jugar:** Muestra el botón de **Ajedrez** (Caballo blanco `ChessPieceSvg` `type="n"` con etiqueta «Ajedrez») y junto a él el botón minimalista de **Sudoku** (ícono SVG discreto de cuadrícula `3×3` con etiqueta «Sudoku»). Al pulsar Ajedrez (desbloqueando `AudioContext` en iOS/Android), abre `NewGameModal.tsx` manteniendo intacto su flujo (`room:create` → `/sala/:roomId`); al pulsar Sudoku, abre `SudokuModeModal.tsx`.
      - **Leer, Aprender, Crear y Enseñar:** Muestran por ahora únicamente el texto centrado **«Prontamente»**.
    - **Tablero limpio (`GameScreen.tsx`):** Se omite `AppLogo` en el encabezado del tablero para dejar el área de juego aún más limpia (manteniendo el isotipo oficial en `favicon.svg` e iconos PWA).
 4. **Sonidos minimalistas siempre activos (`chessAudio.ts`):** Precarga en segundo plano (al primer gesto del usuario) micro-muestras reales de madera en `/audio/*.mp3` reproducidas vía `AudioBufferSourceNode` (`playbackRate` `0.97–1.03`), con respaldo automático en síntesis Web Audio API si algún buffer aún no está disponible. El sonido de la jugada propia es inmediato y el de la jugada del oponente se sincroniza con el asentamiento de la animación de ~1 s (sin sonar en carga inicial ni reconexión).
-5. **Enlaces a salas cerradas o inválidas:** Si un usuario abre `/sala/:roomId` de una partida inexistente, ya cerrada o llena, el cliente limpia la URL con `window.history.replaceState({}, '', '/')`, regresa a `/` y muestra el aviso del sistema correspondiente.
+5. **Enlaces a salas cerradas o inválidas:** Si un usuario abre `/sala/:roomId` (Ajedrez) o `/sudoku/:roomId` (Duelo Sudoku) de una partida inexistente, ya cerrada o llena, el cliente limpia la URL con `window.history.replaceState({}, '', '/')`, regresa a `/` (omitiendo `IntroAnimation`) y muestra el aviso del sistema correspondiente.
 
 ---
 
@@ -159,3 +159,31 @@ Pensada para sobrevivir cambios de app en móvil (p. ej. compartir el enlace por
 4. **Fase 2 (2 minutos después sin movimientos — `INACTIVITY_CLOSE_GRACE_MS`):**
    - `closeTimer` se limpia (`closeTimer = null`), destruye la sala (`INACTIVITY_TIMEOUT`), libera memoria y emite `room:closed` a todos los participantes.
 5. **Garantía contra fugas de memoria:** `clearTimers(room)` limpia de forma obligatoria los 4 temporizadores (`warningTimer`, `closeTimer`, `hostDisconnectTimer`, `guestDisconnectTimer`) y aborta todos los análisis Gemini pendientes (`analysisAbortControllers`) en todos los caminos de cierre (`destroyRoom` y `destroyAllRooms`).
+
+---
+
+## 7. Módulo Sudoku (Modo Solitario offline y Modo Duelo 1 vs 1 con Revancha)
+
+1. **Flujo de entrada obligatorio (`SudokuModeModal.tsx`):**
+   - Al seleccionar **Sudoku** dentro de **Jugar**, lo primero que aparece es un cuadro limpio centrado preguntando: **«¿Deseas jugar en Modo Solitario o Modo Duelo?»**.
+   - **Modo Solitario:** Muestra selector de dificultad (*Fácil*, *Medio*, *Difícil*) e inicia la partida al instante en el cliente (100 % offline, sin crear sala en servidor, sin Socket.io ni BD).
+   - **Modo Duelo (1 vs 1):** Muestra primero una pantalla explicativa clara y breve antes de crear la sala:
+     - *¿En qué consiste?* Ambos jugadores reciben exactamente el mismo tablero al mismo tiempo. Gana quien lo complete correctamente primero. Durante la partida solo se muestra un indicador discreto del avance del rival (p. ej. `Rival: 28/81`), sin ver sus números.
+     - *¿Cómo proceder?* 1. Elegir dificultad (*Fácil*, *Medio*, *Difícil*) y pulsar **«Crear sala»**. 2. Compartir el enlace de invitación (`InviteModal.tsx` con `navigator.share()`). 3. Esperar a que el oponente abra el enlace; la partida inicia automáticamente para ambos.
+     - Botones: **«Volver»** y **«Crear sala»**.
+2. **Diseño de tablero y reglas («cuaderno físico», `SudokuBoard.tsx`):**
+   - Cuadrícula clásica `9×9` con bordes gruesos en los bloques `3×3`, pistas fijas diferenciadas visualmente de los números escritos por el usuario, **sin resaltado automático de errores en rojo ni pistas de la app**.
+   - Teclado numérico táctil (`1–9` y **Borrar**) y soporte completo de teclado físico (`1–9`, `Backspace`/`Delete`, flechas de navegación y atajo para alternar notas).
+   - Interruptor discreto **«Notas / Lápiz»** para anotar candidatos pequeños `1–9` en celdas vacías (al escribir un número definitivo se limpian las notas de esa celda).
+   - Validación automática al completar las 81 casillas y también mediante botón discreto **«Comprobar»**. Si existen errores, se informa de forma neutra sin marcar en rojo ninguna casilla.
+3. **Generación y validación (`sudokuGenerator.ts`, TypeScript puro):**
+   - Backtracking con máscaras de bits y verificador de **solución única** (`countSolutions(board, 2) === 1`) sin dependencias externas.
+   - Calibración de pistas iniciales por dificultad: **Fácil** (`38–42` pistas), **Medio** (`31–34` pistas), **Difícil** (`24–27` pistas).
+   - Validación estricta verificando 81 enteros `1–9`, inmutabilidad de las pistas fijas del tablero inicial y validez completa de filas, columnas y bloques `3×3`.
+4. **Arquitectura Modo Duelo 1 vs 1 y Revancha (`SudokuRoomManager` en RAM):**
+   - Comparte el límite global `MAX_ACTIVE_ROOMS`, ventana de gracia de `20 s` (`sudoku:reconnect` con tokens efímeros comparados con `crypto.timingSafeEqual`), `POST /api/rooms/beacon-exit`, temporizador de inactividad `30 + 2 min` (reiniciado ante progreso, envío o solicitud de revancha), confirmación en 2 pasos (4 s) al salir y logs JSON por `logger.ts`.
+   - **Sincronización justa:** Al crear la sala (`sudoku:create`), la sala queda en `waiting` sin tablero visible; al unirse el invitado (`sudoku:join`), el servidor genera el tablero único y emite `sudoku:start` simultáneamente a ambos jugadores.
+   - **Indicador de avance (`Rival: X/81`):** Cuenta el total de casillas llenas sobre 81 (desde `pistasIniciales/81` hasta `81/81`), reportado por `sudoku:progress` sin transmitir jamás los números del tablero al rival.
+   - **Validación y victoria (`sudoku:submit`):** El servidor es la única fuente de verdad; declara ganador (`sudoku:finished`) al primero que envíe una solución válida completa.
+   - **Revancha (`sudoku:rematch_request`):** Al terminar el duelo, ambos jugadores ven **«Revancha»** y **«Salir»**. Quien pulsa **«Revancha»** ve *«Esperando al rival…»* y el otro recibe el aviso discreto *«Tu rival pide revancha»*. Cuando ambos aceptan, el servidor genera un nuevo tablero con la misma dificultad, reinicia el progreso al total de pistas del nuevo tablero (`pistasIniciales/81`) y arranca automáticamente vía `sudoku:start`.
+   - **Roles de salida:** El anfitrión destruye la sala (`sudoku:end` → `sudoku:closed` para ambos); el invitado solo libera su asiento (`sudoku:leave` → `sudoku:opponent_left` al anfitrión, cancelando revanchas pendientes). Durante reconexiones de hasta 20 s, el cliente conserva localmente los números y notas del jugador.

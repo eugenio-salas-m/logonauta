@@ -7,6 +7,7 @@ export type AiDifficulty = 'easy' | 'medium' | 'hard';
 export type OpponentType = 'human' | 'ai';
 export type GameMode = 'normal' | 'short_challenge';
 export type MistakeSeverity = 'inaccuracy' | 'mistake' | 'blunder';
+export type SudokuDifficulty = 'easy' | 'medium' | 'hard';
 
 export interface RoomCreatePayload {
   opponentType?: OpponentType;
@@ -237,6 +238,100 @@ export interface RoomClosedPayload {
   notice: string;
 }
 
+export interface SudokuStatePayload {
+  difficulty: SudokuDifficulty;
+  status: RoomStatus;
+  round: number;
+  puzzle: number[] | null;
+  myFilledCount: number;
+  opponentFilledCount: number;
+  winner?: PlayerRole;
+  rematchRequestedByMe: boolean;
+  rematchRequestedByOpponent: boolean;
+  notice?: string;
+}
+
+export interface SudokuStartPayload {
+  puzzle: number[];
+  difficulty: SudokuDifficulty;
+  round: number;
+  initialFilledCount: number;
+  status: 'playing';
+  notice: string;
+}
+
+export interface SudokuFinishedPayload {
+  winner: PlayerRole;
+  reason: 'solved';
+  notice: string;
+}
+
+export type SudokuCreateResponse =
+  | {
+      ok: true;
+      roomId: string;
+      role: 'host';
+      reconnectToken: string;
+      state: SudokuStatePayload;
+    }
+  | {
+      ok: false;
+      code: RoomErrorCode;
+      message: string;
+    };
+
+export type SudokuJoinResponse =
+  | {
+      ok: true;
+      roomId: string;
+      role: 'guest';
+      reconnectToken: string;
+      state: SudokuStatePayload;
+      inactivityWarning: InactivityWarningPayload | null;
+    }
+  | {
+      ok: false;
+      code: RoomErrorCode;
+      message: string;
+    };
+
+export type SudokuReconnectResponse =
+  | {
+      ok: true;
+      roomId: string;
+      role: PlayerRole;
+      state: SudokuStatePayload;
+      inactivityWarning: InactivityWarningPayload | null;
+    }
+  | {
+      ok: false;
+      code: RoomErrorCode;
+      message: string;
+    };
+
+export type SudokuSubmitResponse =
+  | {
+      ok: true;
+      valid: boolean;
+      message?: string;
+    }
+  | {
+      ok: false;
+      code: RoomErrorCode;
+      message: string;
+    };
+
+export type SudokuRematchResponse =
+  | {
+      ok: true;
+      status: 'waiting_rival' | 'restarted';
+    }
+  | {
+      ok: false;
+      code: RoomErrorCode;
+      message: string;
+    };
+
 export interface ClientToServerEvents {
   'room:create': (
     payloadOrAck:
@@ -273,6 +368,34 @@ export interface ClientToServerEvents {
     ack: (response: GameAnalyzeResponse) => void
   ) => void;
   'game:end': (payload: { roomId: string }) => void;
+
+  // Módulo Sudoku (Duelo 1 vs 1)
+  'sudoku:create': (
+    payload: { difficulty: SudokuDifficulty },
+    ack: (response: SudokuCreateResponse) => void
+  ) => void;
+  'sudoku:join': (
+    payload: { roomId: string },
+    ack: (response: SudokuJoinResponse) => void
+  ) => void;
+  'sudoku:reconnect': (
+    payload: { roomId: string; token: string },
+    ack: (response: SudokuReconnectResponse) => void
+  ) => void;
+  'sudoku:progress': (payload: { roomId: string; filledCount: number }) => void;
+  'sudoku:submit': (
+    payload: { roomId: string; grid: number[] },
+    ack: (response: SudokuSubmitResponse) => void
+  ) => void;
+  'sudoku:rematch_request': (
+    payload: { roomId: string },
+    ack: (response: SudokuRematchResponse) => void
+  ) => void;
+  'sudoku:leave': (
+    payload: { roomId: string },
+    ack?: (response: RoomLeaveResponse) => void
+  ) => void;
+  'sudoku:end': (payload: { roomId: string }) => void;
 }
 
 export interface ServerToClientEvents {
@@ -283,4 +406,15 @@ export interface ServerToClientEvents {
   'game:state': (payload: GameStatePayload) => void;
   'room:inactivity_warning': (payload: InactivityWarningPayload) => void;
   'room:closed': (payload: RoomClosedPayload) => void;
+
+  // Módulo Sudoku (Duelo 1 vs 1)
+  'sudoku:start': (payload: SudokuStartPayload) => void;
+  'sudoku:opponent_progress': (payload: { filledCount: number }) => void;
+  'sudoku:finished': (payload: SudokuFinishedPayload) => void;
+  'sudoku:rematch_offered': (payload: { notice: string }) => void;
+  'sudoku:opponent_reconnecting': (payload: { notice: string }) => void;
+  'sudoku:opponent_reconnected': (payload: { notice: string }) => void;
+  'sudoku:opponent_left': (payload: RoomPresencePayload) => void;
+  'sudoku:inactivity_warning': (payload: InactivityWarningPayload) => void;
+  'sudoku:closed': (payload: RoomClosedPayload) => void;
 }

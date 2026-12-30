@@ -671,7 +671,10 @@ export function useChessRoom() {
 
     if (roomIdFromPath) {
       void joinRoomById(roomIdFromPath, () => cancelled);
-    } else if (window.location.pathname !== '/') {
+    } else if (
+      window.location.pathname !== '/' &&
+      !/^\/sudoku\/[A-Za-z0-9_-]+\/?$/.test(window.location.pathname)
+    ) {
       window.history.replaceState({}, '', '/');
     }
 

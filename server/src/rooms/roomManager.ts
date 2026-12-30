@@ -84,6 +84,7 @@ export interface RoomManagerOptions {
   reconnectGraceMs: number;
   maxActiveRooms: number;
   maxConcurrentAnalyses: number;
+  getExternalActiveRoomCount?: () => number;
   analyzer: GeminiGameAnalyzer;
   callbacks: RoomManagerCallbacks;
 }
@@ -170,6 +171,7 @@ export class RoomManager {
   private readonly reconnectGraceMs: number;
   private readonly maxActiveRooms: number;
   private readonly maxConcurrentAnalyses: number;
+  private readonly getExternalActiveRoomCount: () => number;
   private readonly analyzer: GeminiGameAnalyzer;
   private readonly callbacks: RoomManagerCallbacks;
   private activeAnalysesCount = 0;
@@ -180,6 +182,8 @@ export class RoomManager {
     this.reconnectGraceMs = options.reconnectGraceMs;
     this.maxActiveRooms = options.maxActiveRooms;
     this.maxConcurrentAnalyses = options.maxConcurrentAnalyses;
+    this.getExternalActiveRoomCount =
+      options.getExternalActiveRoomCount ?? (() => 0);
     this.analyzer = options.analyzer;
     this.callbacks = options.callbacks;
   }
@@ -230,7 +234,9 @@ export class RoomManager {
     }
 
     const alreadyInRoom = this.socketToRoom.has(hostSocketId);
-    if (!alreadyInRoom && this.rooms.size >= this.maxActiveRooms) {
+    const totalActiveRooms =
+      this.rooms.size + this.getExternalActiveRoomCount();
+    if (!alreadyInRoom && totalActiveRooms >= this.maxActiveRooms) {
       logger.warning(
         'MAX_ROOMS_REACHED',
         'Límite máximo de salas activas alcanzado',

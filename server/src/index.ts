@@ -11,9 +11,14 @@ import { GeminiGameAnalyzer } from './ai/geminiAnalyzer.js';
 import { config } from './config.js';
 import { RoomManager } from './rooms/roomManager.js';
 import {
+  SudokuRoomManager,
+  sudokuSocketChannel,
+} from './rooms/sudokuRoomManager.js';
+import {
   emitDisconnectOutcome,
   registerSocketHandlers,
 } from './socket/registerHandlers.js';
+import { emitSudokuDisconnectOutcome } from './socket/registerSudokuHandlers.js';
 import type {
   ClientToServerEvents,
   ServerToClientEvents,
@@ -66,12 +71,15 @@ const analyzer = new GeminiGameAnalyzer({
   baseUrl: config.geminiBaseUrl,
 });
 
+let sudokuRoomManager: SudokuRoomManager;
+
 const roomManager = new RoomManager({
   inactivityWarningMs: config.inactivityWarningMs,
   inactivityCloseGraceMs: config.inactivityCloseGraceMs,
   reconnectGraceMs: config.reconnectGraceMs,
   maxActiveRooms: config.maxActiveRooms,
   maxConcurrentAnalyses: config.maxConcurrentAnalyses,
+  getExternalActiveRoomCount: () => sudokuRoomManager?.getActiveRoomCount() ?? 0,
   analyzer,
   callbacks: {
     onInactivityWarning: (roomId, payload) => {
@@ -89,13 +97,40 @@ const roomManager = new RoomManager({
   },
 });
 
-registerSocketHandlers(io, roomManager);
+sudokuRoomManager = new SudokuRoomManager({
+  inactivityWarningMs: config.inactivityWarningMs,
+  inactivityCloseGraceMs: config.inactivityCloseGraceMs,
+  reconnectGraceMs: config.reconnectGraceMs,
+  maxActiveRooms: config.maxActiveRooms,
+  getExternalActiveRoomCount: () => roomManager.getActiveRoomCount(),
+  callbacks: {
+    onInactivityWarning: (roomId, payload) => {
+      io.to(sudokuSocketChannel(roomId)).emit(
+        'sudoku:inactivity_warning',
+        payload
+      );
+    },
+    onRoomClosed: (roomId, payload) => {
+      const channel = sudokuSocketChannel(roomId);
+      io.to(channel).emit('sudoku:closed', payload);
+      io.in(channel).socketsLeave(channel);
+    },
+    onOpponentLeft: (_roomId, hostSocketId, payload) => {
+      if (hostSocketId) {
+        io.to(hostSocketId).emit('sudoku:opponent_left', payload);
+      }
+    },
+  },
+});
+
+registerSocketHandlers(io, roomManager, sudokuRoomManager);
 
 app.get('/health', (_req, res) => {
   res.setHeader('Cache-Control', NO_CACHE_HEADER);
   res.status(200).json({
     status: 'ok',
-    activeRooms: roomManager.getActiveRoomCount(),
+    activeRooms:
+      roomManager.getActiveRoomCount() + sudokuRoomManager.getActiveRoomCount(),
   });
 });
 
@@ -108,7 +143,12 @@ app.post(
     const token = typeof body?.token === 'string' ? body.token : '';
 
     const outcome = roomManager.handleBeaconExit(roomId, token);
-    emitDisconnectOutcome(io, outcome);
+    if (outcome.type !== 'none') {
+      emitDisconnectOutcome(io, outcome);
+    } else {
+      const sudokuOutcome = sudokuRoomManager.handleBeaconExit(roomId, token);
+      emitSudokuDisconnectOutcome(io, sudokuOutcome);
+    }
     res.sendStatus(204);
   }
 );
@@ -199,8 +239,11 @@ function shutdown(signal: string): void {
   isShuttingDown = true;
 
   const activeRoomIds = roomManager.getActiveRoomIds();
+  const activeSudokuRoomIds = sudokuRoomManager.getActiveRoomIds();
   logger.info('SERVER_SHUTDOWN', `Recibida señal ${signal}, cerrando servidor`, {
-    activeRooms: activeRoomIds.length,
+    activeRooms: activeRoomIds.length + activeSudokuRoomIds.length,
+    activeChessRooms: activeRoomIds.length,
+    activeSudokuRooms: activeSudokuRoomIds.length,
   });
 
   for (const roomId of activeRoomIds) {
@@ -210,7 +253,15 @@ function shutdown(signal: string): void {
     });
   }
 
+  for (const roomId of activeSudokuRoomIds) {
+    io.to(sudokuSocketChannel(roomId)).emit('sudoku:closed', {
+      reason: 'SERVER_SHUTDOWN',
+      notice: 'El servidor se está reiniciando. El duelo ha finalizado.',
+    });
+  }
+
   roomManager.destroyAllRooms();
+  sudokuRoomManager.destroyAllRooms();
 
   const forcedExitTimer = setTimeout(() => process.exit(0), 5000);
   forcedExitTimer.unref();

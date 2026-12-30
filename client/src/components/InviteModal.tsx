@@ -2,10 +2,15 @@ import { useState } from 'react';
 
 interface InviteModalProps {
   inviteUrl: string;
+  shareText?: string;
   onClose: () => void;
 }
 
-export function InviteModal({ inviteUrl, onClose }: InviteModalProps) {
+export function InviteModal({
+  inviteUrl,
+  shareText = 'Únete a mi partida de ajedrez',
+  onClose,
+}: InviteModalProps) {
   const [copied, setCopied] = useState(false);
   const canNativeShare =
     typeof navigator !== 'undefined' && typeof navigator.share === 'function';
@@ -33,7 +38,7 @@ export function InviteModal({ inviteUrl, onClose }: InviteModalProps) {
     try {
       await navigator.share({
         title: 'Logonauta',
-        text: 'Únete a mi partida de ajedrez',
+        text: shareText,
         url: inviteUrl,
       });
     } catch (error) {

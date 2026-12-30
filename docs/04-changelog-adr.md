@@ -113,9 +113,24 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
 - **Decisión:** Implementar `client/src/components/IntroAnimation.tsx` con SVG inline y `@keyframes` CSS puros (~8.65 s totales con pausas perceptibles entre bloques sobre fondo `#000000` y soporte `prefers-reduced-motion`), apilando el círculo exterior blanco sólido (`r="46"`) por detrás de la pieza celeste en el DOM SVG para enmarcarla al encajar. Persistir `logonauta_intro_seen = '1'` en `sessionStorage` para reproducirla una sola vez por sesión y omitirla siempre en accesos directos a `/sala/:roomId` o al regresar de una partida.
 - **Consecuencias:** Animación fluida con 0 KB de assets externos y 0 impacto en backend/WebSockets, garantizando acceso instantáneo a enlaces de invitación.
 
+### ADR-018: Módulo Sudoku en TypeScript puro (Solitario offline + Duelo 1 vs 1 con `SudokuRoomManager` en RAM)
+- **Estado:** Aceptado y vigente.
+- **Contexto:** Incorporar Sudoku dentro del índice *Jugar* manteniendo cero base de datos, cero chat, cero dependencias pesadas y todos los invariantes de Cloud Run (`--max-instances 1`), PWA y reconexión.
+- **Decisión:**
+  - Implementar un generador y validador de solución única en TypeScript puro (`sudokuGenerator.ts`, compartido/espejado en `client/` y `server/`, 0 dependencias externas) con calibración por pistas iniciales (*Fácil* `38–42`, *Medio* `31–34`, *Difícil* `24–27`).
+  - Ejecutar el **Modo Solitario** 100 % offline en el navegador y el **Modo Duelo 1 vs 1** en un `SudokuRoomManager` dedicado en RAM (`/sudoku/:roomId`) que comparte `MAX_ACTIVE_ROOMS`, `POST /api/rooms/beacon-exit`, ventana de gracia de `20 s`, timer de inactividad `30 + 2 min`, apagado `SIGTERM` y logs JSON por `logger.ts`.
+  - Mantener el diseño estilo cuaderno físico (`SudokuBoard.tsx`, sin resaltado rojo automático de errores ni pistas), reportar únicamente `celdas llenas totales / 81` (`Rival: X/81`) sin exponer los números del rival, validar soluciones completas exclusivamente en el servidor (`sudoku:submit`) y soportar revancha mutua (`sudoku:rematch_request` → nuevo tablero vía `sudoku:start`).
+- **Consecuencias:** Cero riesgo de regresión sobre el módulo de Ajedrez, cero impacto en caché/Workbox y generación instantánea en memoria (`< 15 ms`).
+
 ---
 
 ## Changelog técnico
+
+### v1.7.0 — Módulo Sudoku (Modo Solitario offline + Modo Duelo 1 vs 1 con Revancha)
+- **Navegación y entrada (`HomeScreen.tsx`, `SudokuModeModal.tsx`, `App.tsx`):** Botón minimalista de **Sudoku** junto a **Ajedrez** en el índice *Jugar*, cuadro inicial obligatorio (*Modo Solitario* vs *Modo Duelo*), pantalla explicativa previa al Duelo y soporte de ruta directa `/sudoku/:roomId` omitiendo `IntroAnimation`.
+- **Generador y validador (`sudokuGenerator.ts`):** Motor propio en TypeScript puro (0 dependencias) con garantía de solución única en 3 dificultades (*Fácil*, *Medio*, *Difícil*) y validación estricta de pistas fijas y reglas 9×9.
+- **Tablero estilo cuaderno físico (`SudokuBoard.tsx`, `SudokuScreen.tsx`):** Cuadrícula 9×9 con bloques 3×3 marcados, teclado numérico táctil (`1–9` + Borrar), teclado físico, interruptor **«Notas / Lápiz»**, validación al completar 81 casillas o con **«Comprobar»** sin errores marcados en rojo, e indicador discreto `Rival: X/81` en Duelo.
+- **Duelo 1 vs 1 en RAM y Revancha (`sudokuRoomManager.ts`, `registerSudokuHandlers.ts`, `useSudokuRoom.ts`, `server/src/index.ts`):** Eventos `sudoku:create`, `sudoku:join`, `sudoku:start`, `sudoku:progress`, `sudoku:submit`, `sudoku:rematch_request`, `sudoku:reconnect`, `sudoku:leave` y `sudoku:end` integrados con `MAX_ACTIVE_ROOMS`, `beacon-exit`, gracia de 20 s, timer 30 + 2 min, confirmación 2 pasos al salir, `SIGTERM` y logs JSON estructurados.
 
 ### v1.6.1 — Ajustes de tipografía, diseño responsivo móvil y ritmo pausado en intro
 - **Tipografía ampliada (`IntroAnimation.tsx`, `HomeScreen.tsx`):** Escala tipográfica más clara y legible para *«Logonauta»*, *Memorización / Abstracción / Creación*, *«¿Qué quieres hacer?»*, los 5 botones de módulos, *«Ajedrez»*, *← Volver* y *«Prontamente»*.

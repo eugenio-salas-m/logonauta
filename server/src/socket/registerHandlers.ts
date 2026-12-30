@@ -14,6 +14,11 @@ import type {
   ServerToClientEvents,
 } from '../types/socket.js';
 import type { DisconnectOutcome, RoomManager } from '../rooms/roomManager.js';
+import type { SudokuRoomManager } from '../rooms/sudokuRoomManager.js';
+import {
+  emitSudokuDisconnectOutcome,
+  registerSudokuSocketHandlers,
+} from './registerSudokuHandlers.js';
 
 export type TypedSocketServer = Server<
   ClientToServerEvents,
@@ -266,9 +271,11 @@ export function emitDisconnectOutcome(
 
 export function registerSocketHandlers(
   io: TypedSocketServer,
-  roomManager: RoomManager
+  roomManager: RoomManager,
+  sudokuRoomManager: SudokuRoomManager
 ): void {
   io.on('connection', (socket) => {
+    registerSudokuSocketHandlers(io, socket, sudokuRoomManager);
     socket.on('room:create', (rawPayloadOrAck, maybeAck) => {
       const ack =
         typeof rawPayloadOrAck === 'function' ? rawPayloadOrAck : maybeAck;
@@ -493,6 +500,11 @@ export function registerSocketHandlers(
       const immediate = reason === 'client namespace disconnect';
       const outcome = roomManager.handleDisconnect(socket.id, { immediate });
       emitDisconnectOutcome(io, outcome);
+
+      const sudokuOutcome = sudokuRoomManager.handleDisconnect(socket.id, {
+        immediate,
+      });
+      emitSudokuDisconnectOutcome(io, sudokuOutcome);
     });
   });
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { GameScreen } from './components/GameScreen';
 import { HomeScreen } from './components/HomeScreen';
 import { IntroAnimation } from './components/IntroAnimation';
+import { MatrixScreen } from './components/MatrixScreen';
 import { SudokuScreen } from './components/SudokuScreen';
 import { useChessRoom } from './hooks/useChessRoom';
 import { useSudokuRoom } from './hooks/useSudokuRoom';
@@ -28,6 +29,7 @@ function markIntroSeen(): void {
 export function App() {
   const chess = useChessRoom();
   const sudoku = useSudokuRoom();
+  const [isMatrixActive, setIsMatrixActive] = useState(false);
 
   const isConnecting = chess.isConnecting || sudoku.isConnecting;
   const homeNotice = sudoku.systemNotice ?? chess.systemNotice;
@@ -119,6 +121,10 @@ export function App() {
     return <IntroAnimation onComplete={handleIntroComplete} />;
   }
 
+  if (isMatrixActive) {
+    return <MatrixScreen onExit={() => setIsMatrixActive(false)} />;
+  }
+
   return (
     <HomeScreen
       isConnecting={isConnecting}
@@ -126,6 +132,7 @@ export function App() {
       onCreateRoom={(options) => void chess.createRoom(options)}
       onStartSudokuSolo={sudoku.startSoloGame}
       onCreateSudokuDuel={(difficulty) => void sudoku.createDuelRoom(difficulty)}
+      onStartMemoryMatrix={() => setIsMatrixActive(true)}
     />
   );
 }

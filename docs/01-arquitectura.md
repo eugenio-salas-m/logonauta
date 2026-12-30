@@ -48,7 +48,8 @@ flowchart LR
 - **PWA:** `vite-plugin-pwa ^0.21.1` (Workbox en modo `generateSW`)
 - **Tiempo real y ajedrez:** `socket.io-client ^4.8.1`, `chess.js ^1.1.0`
 - **Motor IA y análisis táctico en navegador:** Stockfish WASM **single-threaded lite** (`stockfish`) ejecutado en un Web Worker dedicado (`client/src/services/stockfishEngine.ts`). Al ser single-threaded no utiliza `SharedArrayBuffer`, por lo que no requiere cabeceras COOP/COEP ni cambios en Cloudflare Worker y funciona de forma uniforme en iOS Safari, Android Chrome y desktop sin consumir CPU de Cloud Run ni cuota de Gemini durante la partida. Además de jugar y analizar post-partida, respalda el modo **Alerta de riesgo** (evaluación corta local con `MultiPV = 3` exclusiva de `Agente IA + Normal`).
-- **Audio minimalista con muestras reales + respaldo sintético:** `client/src/services/chessAudio.ts` precarga en segundo plano (al desbloquear el `AudioContext` en el primer gesto móvil) micro-muestras reales de madera en `client/public/audio/*.mp3` (`move.mp3`, `capture.mp3`, `castle.mp3`, `check.mp3`, `promotion.mp3`, `game-end.mp3`) vía `fetch` + `decodeAudioData` y las reproduce con `AudioBufferSourceNode` (`playbackRate` `0.97–1.03`), conservando la síntesis nativa Web Audio API como respaldo automático si alguna muestra aún no está cargada o no está presente.
+- **Audio minimalista con muestras reales + respaldo sintético:** `client/src/services/chessAudio.ts` precarga en segundo plano (al desbloquear el `AudioContext` en el primer gesto móvil) micro-muestras reales de madera en `client/public/audio/*.mp3` (`move.mp3`, `capture.mp3`, `castle.mp3`, `check.mp3`, `promotion.mp3`, `game-end.mp3`) vía `fetch` + `decodeAudioData` y las reproduce con `AudioBufferSourceNode` (`playbackRate` `0.97–1.03`), conservando la síntesis nativa Web Audio API como respaldo automático si alguna muestra aún no está cargada o no está presente. En paralelo, `client/src/services/matrixAudio.ts` reproduce los efectos de **Memory Matrix** (`multiselect.mp3`, `select.mp3`, `low-time.mp3`, `berserk.mp3`, `error.mp3`, `check.mp3`, `game-end.mp3`) desde la misma carpeta `/audio/` con desbloqueo seguro y manejo silencioso de errores.
+- **Módulo Memory Matrix (100 % en cliente):** Juego de memoria visoespacial de 1 jugador (`matrixLevels.ts`, `matrixAudio.ts`, `MatrixBoard.tsx`, `MatrixScreen.tsx`) ejecutado completamente en el navegador sin Socket.io, sin base de datos y sin cambios en `/server`.
 - **Posiciones temáticas (Reto corto):** Catálogo estático curado en `client/src/data/themedPositions.ts` con validación estricta en `server/src/data/themedPositions.ts` (`chess.js`), sin base de datos ni persistencia.
 - **Navegación modular e intro en cliente (`IntroAnimation.tsx`, `HomeScreen.tsx`):** Pantalla de entrada animada con SVG puro y CSS `@keyframes` (0 dependencias externas, 0 KB extra en Workbox) sobre fondo negro (`#000000`), ejecutada una sola vez por sesión mediante `sessionStorage` (`logonauta_intro_seen`), dando paso al hub de 5 módulos (*Jugar*, *Leer*, *Aprender*, *Crear*, *Enseñar*) antes del flujo de salas.
 - **Módulo Sudoku (TypeScript puro, 0 dependencias extra):** Generador y validador determinista de solución única (`client/src/services/sudokuGenerator.ts` y `server/src/sudoku/sudokuGenerator.ts`) en 3 dificultades (*Fácil*, *Medio*, *Difícil*). El Modo Solitario corre 100 % offline en el navegador; el Modo Duelo 1 vs 1 usa Socket.io en RAM sobre `/sudoku/:roomId`.
@@ -83,10 +84,13 @@ Logonauta/
 │       ├── main.tsx
 │       ├── App.tsx
 │       ├── types/socket.ts           # Espejo exacto de server/src/types/socket.ts
-│       ├── data/themedPositions.ts   # Catálogo estático curado de posiciones temáticas (Reto corto)
+│       ├── data/
+│       │   ├── themedPositions.ts    # Catálogo estático curado de posiciones temáticas (Reto corto)
+│       │   └── matrixLevels.ts       # Progresión fija de 12 pasos y generador de patrones (Memory Matrix)
 │       ├── services/
 │       │   ├── socket.ts             # Cliente Socket.io con reconexión controlada
 │       │   ├── chessAudio.ts         # Reproductor Web Audio API (/audio/*.mp3 + respaldo sintético)
+│       │   ├── matrixAudio.ts        # Reproductor Web Audio API para Memory Matrix (/audio/*.mp3)
 │       │   ├── stockfishEngine.ts    # Wrapper UCI de Web Worker Stockfish WASM (juego, alerta riesgo y análisis)
 │       │   └── sudokuGenerator.ts    # Generador/validador Sudoku solución única en TS puro (Solitario offline)
 │       ├── hooks/
@@ -94,7 +98,7 @@ Logonauta/
 │       │   └── useSudokuRoom.ts      # Estado de duelo Sudoku (/sudoku/:roomId), gracia 20 s, progreso y revancha
 │       └── components/               # IntroAnimation, HomeScreen, NewGameModal, GameScreen, ChessBoard,
 │                                     # ChessPieceSvg, AppLogo, InviteModal, PromotionModal, AnalysisModal,
-│                                     # SudokuModeModal, SudokuBoard, SudokuScreen, SystemNotice
+│                                     # SudokuModeModal, SudokuBoard, SudokuScreen, MatrixBoard, MatrixScreen, SystemNotice
 └── server/
     ├── package.json
     ├── tsconfig.json

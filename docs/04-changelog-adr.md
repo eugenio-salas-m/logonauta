@@ -122,9 +122,20 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
   - Mantener el diseño estilo cuaderno físico (`SudokuBoard.tsx`, sin resaltado rojo automático de errores ni pistas), reportar únicamente `celdas llenas totales / 81` (`Rival: X/81`) sin exponer los números del rival, validar soluciones completas exclusivamente en el servidor (`sudoku:submit`) y soportar revancha mutua (`sudoku:rematch_request` → nuevo tablero vía `sudoku:start`).
 - **Consecuencias:** Cero riesgo de regresión sobre el módulo de Ajedrez, cero impacto en caché/Workbox y generación instantánea en memoria (`< 15 ms`).
 
+### ADR-019: Módulo Memory Matrix 100 % en cliente con máquina de estados temporal y audio Web Audio API
+- **Estado:** Aceptado y vigente.
+- **Contexto:** Incorporar un juego de memoria visoespacial de 1 jugador dentro del índice *Jugar* manteniendo cero base de datos, cero carga de backend y limpieza total de temporizadores.
+- **Decisión:** Implementar `matrixLevels.ts`, `matrixAudio.ts`, `MatrixBoard.tsx` y `MatrixScreen.tsx` completamente en `/client` usando animaciones CSS puras (`slideInLeft`, `slideOutRight` y flip/fade 3D para muestra de `3 s`/`4 s`/`5 s` según tamaño y revisión de `2 s` en verde/rojo/amarillo), Pointer Events para selección táctil definitiva y precarga Web Audio API desde `/audio/*.mp3` (ya cubiertos por Workbox `globPatterns` y Express `audio/mpeg`). Toda referencia de `setTimeout` / `setInterval` se centraliza y limpia al cambiar de fase, reiniciar o desmontar el componente.
+- **Consecuencias:** Latencia cero, experiencia fluida en móvil y desktop, cero cambios en `/server` ni en el protocolo Socket.io.
+
 ---
 
 ## Changelog técnico
+
+### v1.8.0 — Módulo Memory Matrix (1 jugador, 100 % en cliente)
+- **Navegación (`HomeScreen.tsx`, `App.tsx`):** Botón minimalista **Memory Matrix** junto a **Ajedrez** y **Sudoku** en el índice *Jugar* (ícono SVG discreto de cuadrícula iluminada + etiqueta «Memory Matrix»), desbloqueando audio en el primer gesto.
+- **Progresión y flujo temporal (`matrixLevels.ts`, `MatrixBoard.tsx`, `MatrixScreen.tsx`, `index.css`):** Partidas de 12 rondas exactas sobre la tabla fija de 12 niveles (`3×3/3` hasta `7×6/14`, sin tablero `8×7`) con avance por acierto total y repetición de dificultad con patrón nuevo ante fallo o timeout; secuencia completa (`slideInLeft` 0.5 s → pausa 1.0 s → patrón amarillo `3.0 s` en `3×3`/`4×4`/`5×5`, `4.0 s` en `6×6` y `5.0 s` en `7×6` → turno 15 s con aviso en `≤ 5 s` → revisión 2.0 s en verde/rojo/amarillo → `slideOutRight` 0.5 s → resumen final con *«Jugar de nuevo»* y *«Volver»*), botón **«Salir»** con confirmación de 2 pasos y limpieza total de timers al salir/desmontar.
+- **Audio dedicado (`matrixAudio.ts`):** Reproducción Web Audio API desde `client/public/audio/` (`multiselect.mp3`, `select.mp3`, `low-time.mp3`, `berserk.mp3`, `error.mp3`, `check.mp3`, `game-end.mp3`) con manejo silencioso de errores.
 
 ### v1.7.0 — Módulo Sudoku (Modo Solitario offline + Modo Duelo 1 vs 1 con Revancha)
 - **Navegación y entrada (`HomeScreen.tsx`, `SudokuModeModal.tsx`, `App.tsx`):** Botón minimalista de **Sudoku** junto a **Ajedrez** en el índice *Jugar*, cuadro inicial obligatorio (*Modo Solitario* vs *Modo Duelo*), pantalla explicativa previa al Duelo y soporte de ruta directa `/sudoku/:roomId` omitiendo `IntroAnimation`.

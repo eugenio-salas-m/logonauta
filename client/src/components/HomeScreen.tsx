@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { unlockChessAudio } from '../services/chessAudio';
+import { unlockMatrixAudio } from '../services/matrixAudio';
 import type { RoomCreatePayload, SudokuDifficulty } from '../types/socket';
 import { ChessPieceSvg } from './ChessPieceSvg';
 import { NewGameModal } from './NewGameModal';
@@ -22,6 +23,29 @@ interface HomeScreenProps {
   onCreateRoom: (options: RoomCreatePayload) => void;
   onStartSudokuSolo: (difficulty: SudokuDifficulty) => void;
   onCreateSudokuDuel: (difficulty: SudokuDifficulty) => void;
+  onStartMemoryMatrix: () => void;
+}
+
+function MatrixIconSvg({ className = 'h-14 w-14' }: { className?: string }) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 64 64"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+    >
+      <rect x="8" y="8" width="13" height="13" rx="3" fill="#334155" />
+      <rect x="25.5" y="8" width="13" height="13" rx="3" fill="#FBBF24" />
+      <rect x="43" y="8" width="13" height="13" rx="3" fill="#334155" />
+      <rect x="8" y="25.5" width="13" height="13" rx="3" fill="#FBBF24" />
+      <rect x="25.5" y="25.5" width="13" height="13" rx="3" fill="#334155" />
+      <rect x="43" y="25.5" width="13" height="13" rx="3" fill="#FBBF24" />
+      <rect x="8" y="43" width="13" height="13" rx="3" fill="#334155" />
+      <rect x="25.5" y="43" width="13" height="13" rx="3" fill="#334155" />
+      <rect x="43" y="43" width="13" height="13" rx="3" fill="#FBBF24" />
+    </svg>
+  );
 }
 
 function SudokuIconSvg({ className = 'h-14 w-14' }: { className?: string }) {
@@ -89,6 +113,7 @@ export function HomeScreen({
   onCreateRoom,
   onStartSudokuSolo,
   onCreateSudokuDuel,
+  onStartMemoryMatrix,
 }: HomeScreenProps) {
   const [activeModule, setActiveModule] = useState<ModuleId | null>(null);
   const [showNewGameModal, setShowNewGameModal] = useState(false);
@@ -108,10 +133,11 @@ export function HomeScreen({
   if (activeModule === 'jugar') {
     const chessLabel = isConnecting ? 'Conectando...' : 'Ajedrez';
     const sudokuLabel = 'Sudoku';
+    const matrixLabel = 'Memory Matrix';
 
     return (
       <main className="home-enter flex min-h-full flex-col items-center justify-center bg-black px-5 py-8">
-        <div className="flex w-full max-w-sm flex-col items-center gap-10">
+        <div className="flex w-full max-w-md flex-col items-center gap-10">
           <div className="flex w-full items-center justify-start">
             <button
               type="button"
@@ -161,6 +187,25 @@ export function HomeScreen({
               </button>
               <span className="text-base font-medium tracking-wide text-zinc-200 sm:text-lg">
                 {sudokuLabel}
+              </span>
+            </div>
+
+            <div className="flex flex-col items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  unlockMatrixAudio();
+                  onStartMemoryMatrix();
+                }}
+                disabled={isConnecting}
+                aria-label={matrixLabel}
+                title={matrixLabel}
+                className="group flex h-28 w-28 items-center justify-center rounded-2xl border border-zinc-700/80 bg-slate-900 shadow-xl transition hover:border-zinc-400 hover:bg-slate-800 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <MatrixIconSvg className="h-14 w-14 transition-transform group-hover:scale-105" />
+              </button>
+              <span className="text-base font-medium tracking-wide text-zinc-200 sm:text-lg">
+                {matrixLabel}
               </span>
             </div>
           </div>

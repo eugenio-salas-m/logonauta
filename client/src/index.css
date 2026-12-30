@@ -162,6 +162,82 @@ body,
   animation: home-fade-in 420ms ease-out both;
 }
 
+@keyframes matrix-slide-in-left {
+  0% {
+    opacity: 0;
+    transform: translate3d(-64px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes matrix-slide-out-right {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(64px, 0, 0);
+  }
+}
+
+@keyframes matrix-tile-pattern {
+  0% {
+    opacity: 0;
+    transform: perspective(420px) rotateY(90deg) scale(0.9);
+  }
+  8% {
+    opacity: 1;
+    transform: perspective(420px) rotateY(0deg) scale(1);
+  }
+  92% {
+    opacity: 1;
+    transform: perspective(420px) rotateY(0deg) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: perspective(420px) rotateY(-90deg) scale(0.9);
+  }
+}
+
+@keyframes matrix-tile-review {
+  0% {
+    opacity: 0;
+    transform: perspective(420px) rotateY(90deg) scale(0.9);
+  }
+  14% {
+    opacity: 1;
+    transform: perspective(420px) rotateY(0deg) scale(1);
+  }
+  86% {
+    opacity: 1;
+    transform: perspective(420px) rotateY(0deg) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: perspective(420px) rotateY(-90deg) scale(0.9);
+  }
+}
+
+.matrix-slide-in {
+  animation: matrix-slide-in-left 500ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.matrix-slide-out {
+  animation: matrix-slide-out-right 500ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+.matrix-tile-pattern {
+  animation: matrix-tile-pattern 3000ms ease-in-out forwards;
+}
+
+.matrix-tile-review {
+  animation: matrix-tile-review 2000ms ease-in-out forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .intro-title,
   .intro-piece-blue,

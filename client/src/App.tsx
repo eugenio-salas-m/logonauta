@@ -1,6 +1,27 @@
+import { useCallback, useEffect, useState } from 'react';
 import { GameScreen } from './components/GameScreen';
 import { HomeScreen } from './components/HomeScreen';
+import { IntroAnimation } from './components/IntroAnimation';
 import { useChessRoom } from './hooks/useChessRoom';
+
+const INTRO_SEEN_STORAGE_KEY = 'logonauta_intro_seen';
+const DIRECT_ROOM_PATH_PATTERN = /^\/sala\/[A-Za-z0-9_-]+\/?$/;
+
+function readIntroSeen(): boolean {
+  try {
+    return window.sessionStorage.getItem(INTRO_SEEN_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markIntroSeen(): void {
+  try {
+    window.sessionStorage.setItem(INTRO_SEEN_STORAGE_KEY, '1');
+  } catch {
+    // Ignora si sessionStorage está restringido por modo privado
+  }
+}
 
 export function App() {
   const {
@@ -34,7 +55,32 @@ export function App() {
     leaveGame,
   } = useChessRoom();
 
+  const [showIntro, setShowIntro] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    if (DIRECT_ROOM_PATH_PATTERN.test(window.location.pathname)) {
+      markIntroSeen();
+      return false;
+    }
+    return !readIntroSeen();
+  });
+
+  useEffect(() => {
+    if (showIntro && (activeRoom || isConnecting || systemNotice)) {
+      markIntroSeen();
+      setShowIntro(false);
+    }
+  }, [showIntro, activeRoom, isConnecting, systemNotice]);
+
+  const handleIntroComplete = useCallback(() => {
+    markIntroSeen();
+    setShowIntro(false);
+  }, []);
+
   if (!activeRoom) {
+    if (showIntro) {
+      return <IntroAnimation onComplete={handleIntroComplete} />;
+    }
+
     return (
       <HomeScreen
         isConnecting={isConnecting}

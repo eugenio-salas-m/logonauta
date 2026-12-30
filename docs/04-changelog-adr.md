@@ -72,7 +72,7 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
 ### ADR-011: Identidad visual SVG unificada y botón principal icónico
 - **Estado:** Aceptado y vigente.
 - **Contexto:** Consolidar una marca visual coherente entre la UI React, el favicon y los iconos instalables de la PWA sin agregar dependencias ni ruido visual.
-- **Decisión:** Adoptar el isotipo SVG oficial (`#0F172A`, `#0EA5E9`, `#F97316`, `#FFFFFF`) en `client/public/favicon.svg`, regenerar `icon-192.png` e `icon-512.png` desde la misma geometría vectorial para `manifest.webmanifest` / `apple-touch-icon` (con cache-busting `?v=2` en `client/index.html`), y convertir el botón principal de `HomeScreen.tsx` en el único control visible mediante el Caballo blanco de `ChessPieceSvg.tsx` (`type="n"`) con `aria-label="Jugar"` y texto oculto `sr-only`. A partir de `v1.5.0`, se retira `AppLogo` del encabezado de `GameScreen.tsx` para maximizar la limpieza visual del tablero.
+- **Decisión:** Adoptar el isotipo SVG oficial (`#0F172A`, `#0EA5E9`, `#F97316`, `#FFFFFF`) en `client/public/favicon.svg`, regenerar `icon-192.png` e `icon-512.png` desde la misma geometría vectorial para `manifest.webmanifest` / `apple-touch-icon` (con cache-busting `?v=2` en `client/index.html`), retirar `AppLogo` del encabezado de `GameScreen.tsx` (`v1.5.0`) y estructurar la pantalla inicial (`v1.6.0`) como un hub minimalista sobre fondo negro (`#000000`) con **«¿Qué quieres hacer?»** y 5 botones de módulos (*Jugar*, *Leer*, *Aprender*, *Crear*, *Enseñar*), ubicando el botón del Caballo blanco (`ChessPieceSvg` `type="n"`) con etiqueta *«Ajedrez»* dentro del índice de *Jugar*.
 - **Consecuencias:** Identidad consistente en navegador, móvil y PWA manteniendo intactas las políticas de `Cache-Control` y el minimalismo del MVP.
 
 ### ADR-012: Motor IA local con Stockfish WASM (single-threaded lite) en Web Worker
@@ -107,9 +107,25 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
   - Definir un catálogo estático curado (`client/src/data/themedPositions.ts` y `server/src/data/themedPositions.ts`) validado estrictamente en backend mediante `chess.js` al crear la sala (`room:create`).
 - **Consecuencias:** Sonido realista de madera con latencia cero y tolerancia total a fallos o ausencia parcial de muestras, manteniendo intactas las políticas de caché de la PWA y cero persistencia.
 
+### ADR-017: Intro animada en SVG puro + CSS `@keyframes` controlada por `sessionStorage`
+- **Estado:** Aceptado y vigente.
+- **Contexto:** Presentar la identidad y los 3 pilares conceptuales de Logonauta (*Memorización*, *Abstracción*, *Creación*) al abrir la aplicación sin añadir dependencias externas, sin penalizar el precaché Workbox ni interrumpir partidas o enlaces de invitación.
+- **Decisión:** Implementar `client/src/components/IntroAnimation.tsx` con SVG inline y `@keyframes` CSS puros (~8.65 s totales con pausas perceptibles entre bloques sobre fondo `#000000` y soporte `prefers-reduced-motion`), apilando el círculo exterior blanco sólido (`r="46"`) por detrás de la pieza celeste en el DOM SVG para enmarcarla al encajar. Persistir `logonauta_intro_seen = '1'` en `sessionStorage` para reproducirla una sola vez por sesión y omitirla siempre en accesos directos a `/sala/:roomId` o al regresar de una partida.
+- **Consecuencias:** Animación fluida con 0 KB de assets externos y 0 impacto en backend/WebSockets, garantizando acceso instantáneo a enlaces de invitación.
+
 ---
 
 ## Changelog técnico
+
+### v1.6.1 — Ajustes de tipografía, diseño responsivo móvil y ritmo pausado en intro
+- **Tipografía ampliada (`IntroAnimation.tsx`, `HomeScreen.tsx`):** Escala tipográfica más clara y legible para *«Logonauta»*, *Memorización / Abstracción / Creación*, *«¿Qué quieres hacer?»*, los 5 botones de módulos, *«Ajedrez»*, *← Volver* y *«Prontamente»*.
+- **Responsividad móvil (`IntroAnimation.tsx`, `HomeScreen.tsx`):** En `< sm`, las 3 palabras de la intro y los 5 botones del Home se apilan verticalmente en una sola columna con ancho cómodo para pulgar, conservando la fila horizontal en `sm:+`.
+- **Ritmo pausado (`IntroAnimation.tsx`, `index.css`):** Secuencia ampliada a ~8.65 s con pausas perceptibles de 450–500 ms entre cada bloque figura + palabra, pausa final de ~1.4 s y fade-out de 750 ms sincronizado con `setTimeout` limpiado al desmontar.
+
+### v1.6.0 — Hub de 5 módulos en Home e Intro animada (SVG + CSS)
+- **Intro animada (`IntroAnimation.tsx`, `index.css`, `App.tsx`):** Secuencia de ~5.2 s en SVG puro + CSS `@keyframes` sobre fondo negro (`#000000`) ensamblando las 3 piezas del logo junto a *«Logonauta»*, *«Memorización»* (`#0EA5E9`), *«Abstracción»* (`#FFFFFF`) y *«Creación»* (`#F97316`), ejecutada una sola vez por sesión vía `sessionStorage` (`logonauta_intro_seen`) y omitida en accesos directos `/sala/:roomId` o al volver desde una partida.
+- **Estructura de módulos (`HomeScreen.tsx`):** Pantalla principal con **«¿Qué quieres hacer?»** y 5 botones minimalistas de texto (*Jugar*, *Leer*, *Aprender*, *Crear*, *Enseñar*). El índice de **Jugar** muestra el botón del Caballo blanco con etiqueta *«Ajedrez»* manteniendo intacto el flujo `NewGameModal.tsx → /sala/:roomId`; los otros 4 módulos muestran *«Prontamente»* con opción discreta para volver al Home.
+- **Fondo negro continuo (`client/index.html`, `client/vite.config.ts`):** `bg-black` y `theme-color: #000000` desde el primer frame.
 
 ### v1.5.1 — Muestras reales de madera en audio (`.mp3` estáticos + respaldo sintético Web Audio API)
 - **Audio híbrido (`client/src/services/chessAudio.ts`):** Precarga en segundo plano (`fetch` + `decodeAudioData` tras el primer gesto) de `/audio/move.mp3`, `/audio/capture.mp3`, `/audio/castle.mp3`, `/audio/check.mp3`, `/audio/promotion.mp3` y `/audio/game-end.mp3` en un `Map<ChessSoundType, AudioBuffer>`, reproducción con `AudioBufferSourceNode` y `playbackRate` orgánico (`0.97–1.03`), doble disparo de `move.mp3` (`+80 ms`) para enroque si falta `castle.mp3`, y respaldo automático a la síntesis Web Audio API si algún archivo aún no está disponible.

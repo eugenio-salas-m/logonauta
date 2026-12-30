@@ -11,12 +11,19 @@ Este documento especifica el comportamiento funcional exacto implementado en `se
    - No existe historial de jugadas visible durante la partida ni reloj de ajedrez. *(El servidor registra un arreglo efímero `moves` en RAM únicamente para alimentar «Analizar partida» cuando `status === 'finished'`, y lo destruye al cerrarse la sala.)*
    - **Cero sugerencias de jugadas:** `ChessBoard.tsx` nunca muestra puntos de casillas legales, flechas ni resaltado persistente del último movimiento. Solo marca con un borde sutil la casilla de la pieza propia actualmente seleccionada y reproduce una animación transitoria de ~1 s en jugadas del oponente que limpia todo resaltado al terminar.
    - **Sin chat:** La única comunicación escrita visible en pantalla son los avisos del sistema (`SystemNotice.tsx`).
-3. **Entrada mínima, configuración previa y tablero limpio:**
-   - La pantalla inicial (`/`) conserva el diseño estrictamente minimalista mostrando únicamente el botón icónico del Caballo blanco (`ChessPieceSvg` `type="n"`, `aria-label="Jugar"`, texto `sr-only`) y `SystemNotice` si corresponde.
-   - Al pulsar el botón del Caballo blanco (lo que además desbloquea `AudioContext` en iOS/Android), se abre el cuadro limpio de configuración previa (`NewGameModal.tsx`) con dos secciones de dos opciones cada una antes de entrar al tablero:
-     - **Tipo de oponente:** `1 vs 1` o `Agente IA` (despliega los 3 niveles de Stockfish: *Fácil*, *Medio*, *Difícil*).
-     - **Modo de juego:** `Normal` o `Reto corto` (despliega el selector de posiciones temáticas curadas de `themedPositions.ts`).
-   - En la vista del tablero (`GameScreen.tsx`) se omite `AppLogo` para dejar el área de juego aún más limpia (manteniendo el isotipo oficial en `favicon.svg` e iconos PWA).
+3. **Animación de entrada (Intro), hub de módulos en Home (`/`) y tablero limpio:**
+   - **Fondo negro continuo (`#000000`):** Aplicado desde `client/index.html` (`bg-black`, `theme-color: #000000`) para evitar destellos previos al montaje de React y mantener continuidad visual entre intro, Home, índices y tablero.
+   - **Intro animada (`IntroAnimation.tsx`):** Se ejecuta **una sola vez por sesión** (`sessionStorage` → `logonauta_intro_seen = '1'`) al entrar a `/` sin redirección ni partida activa (se omite siempre al entrar directo a un enlace `/sala/:roomId` o al regresar de una partida). Secuencia pausada de ~8.65 s en SVG puro + CSS `@keyframes` con pausas perceptibles (~450–500 ms) entre cada bloque figura + palabra:
+     1. Título **«Logonauta»** en blanco arriba del logo → pausa.
+     2. **Pieza 1** (círculo celeste `#0EA5E9`, `cx="42" cy="58" r="28"`) entra desplazándose y girando → aparece **«Memorización»** en `#0EA5E9` → pausa.
+     3. **Pieza 2** (círculo exterior blanco sólido `#FFFFFF`, `cx="50" cy="50" r="46"`, apilado por detrás de la pieza celeste en el SVG) entra desplazándose → aparece **«Abstracción»** en `#FFFFFF` → pausa.
+     4. **Pieza 3** (puntero/haz con astro naranja `#F97316`) entra desplazándose y girando → al encajar aparece el núcleo central blanco (`#FFFFFF`) y **«Creación»** en `#F97316`.
+     5. Pausa final de ~1.4 s con el logo ensamblado y las 3 palabras debajo (apiladas en columna en móvil `< sm` y en fila horizontal en `sm:+`), seguida de un desvanecimiento suave hacia el Home.
+   - **Home principal (`HomeScreen.tsx`):** Muestra `SystemNotice` si corresponde, el texto **«¿Qué quieres hacer?»** y 5 botones minimalistas de texto con la estética sobria del botón de ajedrez: **Jugar**, **Leer**, **Aprender**, **Crear** y **Enseñar** (apilados en una columna cómoda en móvil `< sm` y distribuidos en fila en `sm:+`).
+   - **Índices de módulos (con botón discreto «Volver» al Home):**
+     - **Jugar:** Muestra el botón del Caballo blanco (`ChessPieceSvg` `type="n"`, `aria-label="Ajedrez"`) con la etiqueta pequeña **«Ajedrez»** debajo. Al pulsarlo (desbloqueando `AudioContext` en iOS/Android), abre `NewGameModal.tsx` con dos secciones de dos opciones (**Tipo de oponente:** `1 vs 1` / `Agente IA` con niveles *Fácil*, *Medio*, *Difícil*; **Modo de juego:** `Normal` / `Reto corto` con posiciones temáticas curadas de `themedPositions.ts`).
+     - **Leer, Aprender, Crear y Enseñar:** Muestran por ahora únicamente el texto centrado **«Prontamente»**.
+   - **Tablero limpio (`GameScreen.tsx`):** Se omite `AppLogo` en el encabezado del tablero para dejar el área de juego aún más limpia (manteniendo el isotipo oficial en `favicon.svg` e iconos PWA).
 4. **Sonidos minimalistas siempre activos (`chessAudio.ts`):** Precarga en segundo plano (al primer gesto del usuario) micro-muestras reales de madera en `/audio/*.mp3` reproducidas vía `AudioBufferSourceNode` (`playbackRate` `0.97–1.03`), con respaldo automático en síntesis Web Audio API si algún buffer aún no está disponible. El sonido de la jugada propia es inmediato y el de la jugada del oponente se sincroniza con el asentamiento de la animación de ~1 s (sin sonar en carga inicial ni reconexión).
 5. **Enlaces a salas cerradas o inválidas:** Si un usuario abre `/sala/:roomId` de una partida inexistente, ya cerrada o llena, el cliente limpia la URL con `window.history.replaceState({}, '', '/')`, regresa a `/` y muestra el aviso del sistema correspondiente.
 
@@ -46,7 +53,7 @@ Cada sala vive en `RoomManager` dentro de `rooms: Map<string, Room>` con índice
 | Aspecto | Anfitrión (`host`) | Invitado (`guest`) | Tercero |
 | :--- | :--- | :--- | :--- |
 | **Color y orientación** | Blancas (`w`), abajo | Negras (`b`), tablero invertido | Rechazado (`ROOM_FULL`) |
-| **Ingreso** | Botón del Caballo → `NewGameModal` (`room:create`) | Enlace `/sala/:roomId` (`room:join`) | Redirigido a `/` con aviso |
+| **Ingreso** | Home → Jugar → Ajedrez → `NewGameModal` (`room:create`) | Enlace `/sala/:roomId` (`room:join`) | Redirigido a `/` con aviso |
 | **Botón «Enlace» / `InviteModal`** | Visible **únicamente en modo `1 vs 1`** mientras `status === 'waiting'` (`InviteModal` se abre al crear una sala `1 vs 1` y se cierra al unirse un invitado). Nunca visible en modo `Agente IA`. | No aplica | No aplica |
 | **Botón «Alerta de riesgo»** | Visible **únicamente en modo `Agente IA + Normal`** tras la primera jugada (`moveSeq >= 1`) y desaparece al finalizar la partida (`status === 'finished'`). No disponible en `1 vs 1` ni en `Reto corto`. | No aplica | No aplica |
 | **Botón de salida / cierre** | **«Terminar juego»** → confirmación en 2 pasos (4 s: *«¿Confirmar cierre?»*) → emite `game:end` y **destruye la sala** para ambos. | **«Salir de la partida»** → confirmación en 2 pasos (4 s: *«¿Confirmar salida?»*) → emite `room:leave` y **solo libera su puesto** manteniendo el tablero. | No aplica |

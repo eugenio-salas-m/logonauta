@@ -33,9 +33,25 @@ interface WoodHitOptions {
   bodyType?: 'triangle' | 'sine';
 }
 
+export const AUDIO_SAMPLE_URLS: Record<ChessSoundType, string> = {
+  move: '/audio/move.mp3',
+  capture: '/audio/capture.mp3',
+  castle: '/audio/castle.mp3',
+  check: '/audio/check.mp3',
+  promotion: '/audio/promotion.mp3',
+  gameEnd: '/audio/game-end.mp3',
+};
+
+const CASTLE_DOUBLE_TAP_DELAY_SECONDS = 0.08;
+const SAMPLE_PLAYBACK_RATE_MIN = 0.97;
+const SAMPLE_PLAYBACK_RATE_MAX = 1.03;
+
 let audioCtx: AudioContext | null = null;
 let pinkNoiseBuffer: AudioBuffer | null = null;
 let gestureListenerAttached = false;
+let preloadStarted = false;
+
+const sampleBuffers = new Map<ChessSoundType, AudioBuffer>();
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -53,9 +69,45 @@ function getAudioContext(): AudioContext | null {
   }
 }
 
+async function loadSingleSample(
+  ctx: AudioContext,
+  type: ChessSoundType,
+  url: string
+): Promise<void> {
+  try {
+    const response = await fetch(url);
+    if (!response.ok) return;
+
+    const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+    if (contentType.includes('text/html')) {
+      return;
+    }
+
+    const arrayBuffer = await response.arrayBuffer();
+    if (arrayBuffer.byteLength === 0) return;
+
+    const decoded = await ctx.decodeAudioData(arrayBuffer);
+    sampleBuffers.set(type, decoded);
+  } catch {
+    // Si el archivo no existe o falla decodeAudioData, se usará la síntesis de respaldo.
+  }
+}
+
+function preloadAudioSamples(ctx: AudioContext): void {
+  if (preloadStarted || typeof fetch !== 'function') return;
+  preloadStarted = true;
+
+  const entries = Object.entries(AUDIO_SAMPLE_URLS) as Array<
+    [ChessSoundType, string]
+  >;
+  for (const [type, url] of entries) {
+    void loadSingleSample(ctx, type, url);
+  }
+}
+
 /**
  * Genera y cachea un buffer corto de ruido rosa orgánico (filtro de Paul Kellet)
- * con fade-in de 1.5 ms para evitar clicks digitales.
+ * con fade-in de 1.5 ms para evitar clicks digitales (usado por el respaldo sintético).
  */
 function getPinkNoiseBuffer(ctx: AudioContext): AudioBuffer {
   if (pinkNoiseBuffer && pinkNoiseBuffer.sampleRate === ctx.sampleRate) {
@@ -111,6 +163,8 @@ export function unlockChessAudio(): void {
       // Silencioso si el navegador aún requiere otro gesto del usuario
     });
   }
+
+  preloadAudioSamples(ctx);
 }
 
 export function ensureAudioUnlockListeners(): void {
@@ -132,14 +186,73 @@ export function ensureAudioUnlockListeners(): void {
 }
 
 /**
- * Variación orgánica mínima (±3%) para evitar repetición mecánica robótica.
+ * Variación orgánica mínima (0.97–1.03) para evitar repetición mecánica.
  */
-function subtleJitter(): number {
-  return 0.97 + Math.random() * 0.06;
+function subtlePlaybackRate(): number {
+  return (
+    SAMPLE_PLAYBACK_RATE_MIN +
+    Math.random() * (SAMPLE_PLAYBACK_RATE_MAX - SAMPLE_PLAYBACK_RATE_MIN)
+  );
+}
+
+function playSampleBuffer(
+  ctx: AudioContext,
+  buffer: AudioBuffer,
+  startTime: number,
+  gainLevel = 0.85
+): void {
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.playbackRate.setValueAtTime(subtlePlaybackRate(), startTime);
+
+  const gain = ctx.createGain();
+  gain.gain.setValueAtTime(gainLevel, startTime);
+
+  source.connect(gain);
+  gain.connect(ctx.destination);
+  source.start(startTime);
+}
+
+function tryPlaySample(
+  ctx: AudioContext,
+  type: ChessSoundType,
+  now: number
+): boolean {
+  const directBuffer = sampleBuffers.get(type);
+  if (directBuffer) {
+    playSampleBuffer(ctx, directBuffer, now);
+    return true;
+  }
+
+  // Enroque sin castle.mp3: dispara move.mp3 dos veces con ~80 ms de diferencia
+  if (type === 'castle') {
+    const moveBuffer = sampleBuffers.get('move');
+    if (moveBuffer) {
+      playSampleBuffer(ctx, moveBuffer, now, 0.8);
+      playSampleBuffer(
+        ctx,
+        moveBuffer,
+        now + CASTLE_DOUBLE_TAP_DELAY_SECONDS,
+        0.85
+      );
+      return true;
+    }
+  }
+
+  // Fin de partida sin game-end.mp3: reutiliza promotion.mp3 si está disponible
+  if (type === 'gameEnd') {
+    const promoBuffer = sampleBuffers.get('promotion');
+    if (promoBuffer) {
+      playSampleBuffer(ctx, promoBuffer, now, 0.85);
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**
- * Sintetiza un golpe de pieza de madera combinando:
+ * Respaldo sintético: golpe de pieza de madera combinando:
  * 1) Capa de ruido rosa muy corto (~15–25 ms) filtrado en bandpass (clac inicial).
  * 2) Oscilador triangle/sine grave filtrado con pitch drop rápido (~45–60 ms) y
  *    envolvente exponencial suave sin clicks (cuerpo de madera).
@@ -149,11 +262,10 @@ function triggerWoodHit(
   startTime: number,
   options: WoodHitOptions
 ): void {
-  const jitter = subtleJitter();
+  const jitter = subtlePlaybackRate();
   const clackDuration = options.clackDuration;
   const bodyDuration = options.bodyDuration;
 
-  // 1) Capa de clac inicial (ruido rosa -> bandpass -> envolvente suave)
   const noise = ctx.createBufferSource();
   noise.buffer = getPinkNoiseBuffer(ctx);
 
@@ -176,7 +288,6 @@ function triggerWoodHit(
   noise.start(startTime);
   noise.stop(startTime + clackDuration + 0.008);
 
-  // 2) Capa de cuerpo de madera (oscilador grave -> lowpass -> pitch drop + envolvente suave)
   const osc = ctx.createOscillator();
   osc.type = options.bodyType ?? 'triangle';
   osc.frequency.setValueAtTime(options.bodyStartFreq * jitter, startTime);
@@ -202,10 +313,6 @@ function triggerWoodHit(
   osc.stop(startTime + bodyDuration + 0.01);
 }
 
-/**
- * Nota cálida acústica (tipo marimba/madera resonante suavizada con lowpass),
- * sin ataque brusco ni timbre electrónico estridente.
- */
 function triggerWarmAcousticNote(
   ctx: AudioContext,
   startTime: number,
@@ -234,142 +341,147 @@ function triggerWarmAcousticNote(
   osc.stop(startTime + duration + 0.012);
 }
 
+function playSynthesizedFallback(
+  ctx: AudioContext,
+  type: ChessSoundType,
+  now: number
+): void {
+  switch (type) {
+    case 'move':
+      triggerWoodHit(ctx, now, {
+        clackDuration: 0.018,
+        clackFreq: 1180,
+        clackQ: 1.9,
+        clackGain: 0.22,
+        bodyStartFreq: 215,
+        bodyEndFreq: 84,
+        bodyDuration: 0.05,
+        bodyLowpassFreq: 520,
+        bodyGain: 0.21,
+        bodyType: 'triangle',
+      });
+      break;
+
+    case 'capture':
+      triggerWoodHit(ctx, now, {
+        clackDuration: 0.022,
+        clackFreq: 1720,
+        clackQ: 1.5,
+        clackGain: 0.3,
+        bodyStartFreq: 240,
+        bodyEndFreq: 74,
+        bodyDuration: 0.058,
+        bodyLowpassFreq: 640,
+        bodyGain: 0.28,
+        bodyType: 'triangle',
+      });
+      triggerWoodHit(ctx, now + 0.024, {
+        clackDuration: 0.015,
+        clackFreq: 980,
+        clackQ: 2.1,
+        clackGain: 0.11,
+        bodyStartFreq: 185,
+        bodyEndFreq: 70,
+        bodyDuration: 0.048,
+        bodyLowpassFreq: 460,
+        bodyGain: 0.16,
+        bodyType: 'sine',
+      });
+      break;
+
+    case 'castle':
+      triggerWoodHit(ctx, now, {
+        clackDuration: 0.018,
+        clackFreq: 1080,
+        clackQ: 1.9,
+        clackGain: 0.2,
+        bodyStartFreq: 205,
+        bodyEndFreq: 80,
+        bodyDuration: 0.048,
+        bodyLowpassFreq: 490,
+        bodyGain: 0.19,
+        bodyType: 'triangle',
+      });
+      triggerWoodHit(ctx, now + CASTLE_DOUBLE_TAP_DELAY_SECONDS, {
+        clackDuration: 0.019,
+        clackFreq: 1320,
+        clackQ: 1.8,
+        clackGain: 0.22,
+        bodyStartFreq: 230,
+        bodyEndFreq: 88,
+        bodyDuration: 0.052,
+        bodyLowpassFreq: 550,
+        bodyGain: 0.21,
+        bodyType: 'triangle',
+      });
+      break;
+
+    case 'check':
+      triggerWoodHit(ctx, now, {
+        clackDuration: 0.02,
+        clackFreq: 1420,
+        clackQ: 1.7,
+        clackGain: 0.24,
+        bodyStartFreq: 225,
+        bodyEndFreq: 82,
+        bodyDuration: 0.052,
+        bodyLowpassFreq: 560,
+        bodyGain: 0.23,
+        bodyType: 'triangle',
+      });
+      triggerWarmAcousticNote(ctx, now + 0.014, 523.25, 0.135, 0.06);
+      triggerWarmAcousticNote(ctx, now + 0.018, 783.99, 0.095, 0.022);
+      break;
+
+    case 'promotion':
+      triggerWoodHit(ctx, now, {
+        clackDuration: 0.019,
+        clackFreq: 1300,
+        clackQ: 1.8,
+        clackGain: 0.22,
+        bodyStartFreq: 220,
+        bodyEndFreq: 86,
+        bodyDuration: 0.05,
+        bodyLowpassFreq: 540,
+        bodyGain: 0.2,
+        bodyType: 'triangle',
+      });
+      triggerWarmAcousticNote(ctx, now + 0.022, 329.63, 0.16, 0.055);
+      triggerWarmAcousticNote(ctx, now + 0.085, 493.88, 0.21, 0.06);
+      break;
+
+    case 'gameEnd':
+      triggerWoodHit(ctx, now, {
+        clackDuration: 0.02,
+        clackFreq: 1120,
+        clackQ: 1.9,
+        clackGain: 0.21,
+        bodyStartFreq: 205,
+        bodyEndFreq: 78,
+        bodyDuration: 0.056,
+        bodyLowpassFreq: 500,
+        bodyGain: 0.21,
+        bodyType: 'triangle',
+      });
+      triggerWarmAcousticNote(ctx, now + 0.026, 261.63, 0.22, 0.055);
+      triggerWarmAcousticNote(ctx, now + 0.072, 392.0, 0.25, 0.06);
+      break;
+  }
+}
+
 export function playChessSound(type: ChessSoundType): void {
   const ctx = getAudioContext();
   if (!ctx) return;
 
+  preloadAudioSamples(ctx);
+
   const schedule = () => {
     try {
       const now = ctx.currentTime + 0.005;
-
-      switch (type) {
-        // Toque seco y cálido de madera
-        case 'move':
-          triggerWoodHit(ctx, now, {
-            clackDuration: 0.018,
-            clackFreq: 1180,
-            clackQ: 1.9,
-            clackGain: 0.22,
-            bodyStartFreq: 215,
-            bodyEndFreq: 84,
-            bodyDuration: 0.05,
-            bodyLowpassFreq: 520,
-            bodyGain: 0.21,
-            bodyType: 'triangle',
-          });
-          break;
-
-        // Ataque ligeramente más brillante + cuerpo un poco más firme
-        case 'capture':
-          triggerWoodHit(ctx, now, {
-            clackDuration: 0.022,
-            clackFreq: 1720,
-            clackQ: 1.5,
-            clackGain: 0.3,
-            bodyStartFreq: 240,
-            bodyEndFreq: 74,
-            bodyDuration: 0.058,
-            bodyLowpassFreq: 640,
-            bodyGain: 0.28,
-            bodyType: 'triangle',
-          });
-          // Asentamiento secundario sutil de la pieza capturadora
-          triggerWoodHit(ctx, now + 0.024, {
-            clackDuration: 0.015,
-            clackFreq: 980,
-            clackQ: 2.1,
-            clackGain: 0.11,
-            bodyStartFreq: 185,
-            bodyEndFreq: 70,
-            bodyDuration: 0.048,
-            bodyLowpassFreq: 460,
-            bodyGain: 0.16,
-            bodyType: 'sine',
-          });
-          break;
-
-        // Doble toque de madera separado por ~80 ms (rey y torre)
-        case 'castle':
-          triggerWoodHit(ctx, now, {
-            clackDuration: 0.018,
-            clackFreq: 1080,
-            clackQ: 1.9,
-            clackGain: 0.2,
-            bodyStartFreq: 205,
-            bodyEndFreq: 80,
-            bodyDuration: 0.048,
-            bodyLowpassFreq: 490,
-            bodyGain: 0.19,
-            bodyType: 'triangle',
-          });
-          triggerWoodHit(ctx, now + 0.08, {
-            clackDuration: 0.019,
-            clackFreq: 1320,
-            clackQ: 1.8,
-            clackGain: 0.22,
-            bodyStartFreq: 230,
-            bodyEndFreq: 88,
-            bodyDuration: 0.052,
-            bodyLowpassFreq: 550,
-            bodyGain: 0.21,
-            bodyType: 'triangle',
-          });
-          break;
-
-        // Golpe de madera + armónico sutil y corto (no estridente)
-        case 'check':
-          triggerWoodHit(ctx, now, {
-            clackDuration: 0.02,
-            clackFreq: 1420,
-            clackQ: 1.7,
-            clackGain: 0.24,
-            bodyStartFreq: 225,
-            bodyEndFreq: 82,
-            bodyDuration: 0.052,
-            bodyLowpassFreq: 560,
-            bodyGain: 0.23,
-            bodyType: 'triangle',
-          });
-          triggerWarmAcousticNote(ctx, now + 0.014, 523.25, 0.135, 0.06);
-          triggerWarmAcousticNote(ctx, now + 0.018, 783.99, 0.095, 0.022);
-          break;
-
-        // Coronación: golpe de madera + acorde breve y cálido ascendente
-        case 'promotion':
-          triggerWoodHit(ctx, now, {
-            clackDuration: 0.019,
-            clackFreq: 1300,
-            clackQ: 1.8,
-            clackGain: 0.22,
-            bodyStartFreq: 220,
-            bodyEndFreq: 86,
-            bodyDuration: 0.05,
-            bodyLowpassFreq: 540,
-            bodyGain: 0.2,
-            bodyType: 'triangle',
-          });
-          triggerWarmAcousticNote(ctx, now + 0.022, 329.63, 0.16, 0.055);
-          triggerWarmAcousticNote(ctx, now + 0.085, 493.88, 0.21, 0.06);
-          break;
-
-        // Fin de partida: golpe de madera + acorde cálido breve de dos notas
-        case 'gameEnd':
-          triggerWoodHit(ctx, now, {
-            clackDuration: 0.02,
-            clackFreq: 1120,
-            clackQ: 1.9,
-            clackGain: 0.21,
-            bodyStartFreq: 205,
-            bodyEndFreq: 78,
-            bodyDuration: 0.056,
-            bodyLowpassFreq: 500,
-            bodyGain: 0.21,
-            bodyType: 'triangle',
-          });
-          triggerWarmAcousticNote(ctx, now + 0.026, 261.63, 0.22, 0.055);
-          triggerWarmAcousticNote(ctx, now + 0.072, 392.0, 0.25, 0.06);
-          break;
+      if (tryPlaySample(ctx, type, now)) {
+        return;
       }
+      playSynthesizedFallback(ctx, type, now);
     } catch {
       // Silencioso si el contexto no permite reproducir en este instante
     }

@@ -125,6 +125,8 @@ if (fs.existsSync(config.clientDistPath)) {
 
         if (fileName.endsWith('.wasm')) {
           res.setHeader('Content-Type', 'application/wasm');
+        } else if (fileName.endsWith('.mp3')) {
+          res.setHeader('Content-Type', 'audio/mpeg');
         }
 
         if (NO_CACHE_FILES.has(fileName)) {
@@ -134,6 +136,8 @@ if (fs.existsSync(config.clientDistPath)) {
           relativePath.startsWith('stockfish/')
         ) {
           res.setHeader('Cache-Control', IMMUTABLE_CACHE_HEADER);
+        } else if (relativePath.startsWith('audio/')) {
+          res.setHeader('Cache-Control', STATIC_ASSET_CACHE_HEADER);
         } else {
           res.setHeader('Cache-Control', STATIC_ASSET_CACHE_HEADER);
         }
@@ -149,6 +153,11 @@ if (fs.existsSync(config.clientDistPath)) {
       req.path === '/health'
     ) {
       next();
+      return;
+    }
+    if (req.path.startsWith('/audio/')) {
+      res.setHeader('Cache-Control', NO_CACHE_HEADER);
+      res.sendStatus(404);
       return;
     }
     res.setHeader('Cache-Control', NO_CACHE_HEADER);

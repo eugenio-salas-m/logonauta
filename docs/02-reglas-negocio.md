@@ -17,7 +17,7 @@ Este documento especifica el comportamiento funcional exacto implementado en `se
      - **Tipo de oponente:** `1 vs 1` o `Agente IA` (despliega los 3 niveles de Stockfish: *Fácil*, *Medio*, *Difícil*).
      - **Modo de juego:** `Normal` o `Reto corto` (despliega el selector de posiciones temáticas curadas de `themedPositions.ts`).
    - En la vista del tablero (`GameScreen.tsx`) se omite `AppLogo` para dejar el área de juego aún más limpia (manteniendo el isotipo oficial en `favicon.svg` e iconos PWA).
-4. **Sonidos minimalistas siempre activos (`chessAudio.ts`):** Síntesis nativa vía Web Audio API (sin archivos de audio externos) con golpes secos y cálidos tipo madera para movimiento normal, captura, enroque, jaque y coronación/fin de partida. El `AudioContext` se desbloquea tras el primer gesto del usuario; el sonido de la jugada propia es inmediato y el de la jugada del oponente se sincroniza con el asentamiento de la animación de ~1 s (sin sonar en carga inicial ni reconexión).
+4. **Sonidos minimalistas siempre activos (`chessAudio.ts`):** Precarga en segundo plano (al primer gesto del usuario) micro-muestras reales de madera en `/audio/*.mp3` reproducidas vía `AudioBufferSourceNode` (`playbackRate` `0.97–1.03`), con respaldo automático en síntesis Web Audio API si algún buffer aún no está disponible. El sonido de la jugada propia es inmediato y el de la jugada del oponente se sincroniza con el asentamiento de la animación de ~1 s (sin sonar en carga inicial ni reconexión).
 5. **Enlaces a salas cerradas o inválidas:** Si un usuario abre `/sala/:roomId` de una partida inexistente, ya cerrada o llena, el cliente limpia la URL con `window.history.replaceState({}, '', '/')`, regresa a `/` y muestra el aviso del sistema correspondiente.
 
 ---

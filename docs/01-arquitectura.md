@@ -48,7 +48,7 @@ flowchart LR
 - **PWA:** `vite-plugin-pwa ^0.21.1` (Workbox en modo `generateSW`)
 - **Tiempo real y ajedrez:** `socket.io-client ^4.8.1`, `chess.js ^1.1.0`
 - **Motor IA y análisis táctico en navegador:** Stockfish WASM **single-threaded lite** (`stockfish`) ejecutado en un Web Worker dedicado (`client/src/services/stockfishEngine.ts`). Al ser single-threaded no utiliza `SharedArrayBuffer`, por lo que no requiere cabeceras COOP/COEP ni cambios en Cloudflare Worker y funciona de forma uniforme en iOS Safari, Android Chrome y desktop sin consumir CPU de Cloud Run ni cuota de Gemini durante la partida. Además de jugar y analizar post-partida, respalda el modo **Alerta de riesgo** (evaluación corta local con `MultiPV = 3` exclusiva de `Agente IA + Normal`).
-- **Audio sintético minimalista:** `client/src/services/chessAudio.ts` utiliza **Web Audio API nativa** sin archivos `.mp3`/`.wav` externos (**0 KB** extra en el precaché de Workbox), sintetizando impactos cálidos tipo madera para jugadas, capturas, enroques, jaques y coronación/fin de partida con desbloqueo seguro en el primer gesto móvil.
+- **Audio minimalista con muestras reales + respaldo sintético:** `client/src/services/chessAudio.ts` precarga en segundo plano (al desbloquear el `AudioContext` en el primer gesto móvil) micro-muestras reales de madera en `client/public/audio/*.mp3` (`move.mp3`, `capture.mp3`, `castle.mp3`, `check.mp3`, `promotion.mp3`, `game-end.mp3`) vía `fetch` + `decodeAudioData` y las reproduce con `AudioBufferSourceNode` (`playbackRate` `0.97–1.03`), conservando la síntesis nativa Web Audio API como respaldo automático si alguna muestra aún no está cargada o no está presente.
 - **Posiciones temáticas (Reto corto):** Catálogo estático curado en `client/src/data/themedPositions.ts` con validación estricta en `server/src/data/themedPositions.ts` (`chess.js`), sin base de datos ni persistencia.
 - **Ruteo:** History API nativa (`/`, `/sala/:roomId`) gestionada en `client/src/hooks/useChessRoom.ts` (sin router externo, para mantener la instancia del socket viva durante la transición de `/` a `/sala/:roomId`).
 
@@ -76,7 +76,7 @@ Logonauta/
 │   ├── index.html
 │   ├── vite.config.ts                # React + VitePWA (Workbox CacheFirst para /stockfish/*) + proxy dev
 │   ├── tailwind.config.ts
-│   ├── public/                       # favicon.svg, icon-192.png, icon-512.png, stockfish/* (JS + WASM)
+│   ├── public/                       # favicon.svg, icon-192.png, icon-512.png, audio/*.mp3, stockfish/* (JS + WASM)
 │   └── src/
 │       ├── main.tsx
 │       ├── App.tsx
@@ -84,7 +84,7 @@ Logonauta/
 │       ├── data/themedPositions.ts   # Catálogo estático curado de posiciones temáticas (Reto corto)
 │       ├── services/
 │       │   ├── socket.ts             # Cliente Socket.io con reconexión controlada
-│       │   ├── chessAudio.ts         # Síntesis Web Audio API nativa (sin .mp3/.wav)
+│       │   ├── chessAudio.ts         # Reproductor Web Audio API (/audio/*.mp3 + respaldo sintético)
 │       │   └── stockfishEngine.ts    # Wrapper UCI de Web Worker Stockfish WASM (juego, alerta riesgo y análisis)
 │       ├── hooks/useChessRoom.ts     # Estado de sala, Stockfish, Alerta de riesgo, audio, análisis y reconexión
 │       └── components/               # HomeScreen, NewGameModal, GameScreen, ChessBoard, ChessPieceSvg,
@@ -159,6 +159,7 @@ Configuradas en `server/src/index.ts` mediante `setHeaders` de `express.static` 
 | `/health` | `no-cache, no-store, must-revalidate` | Lectura siempre en vivo del estado y número de salas activas. |
 | `/assets/*` (JS y CSS con hash de Vite) | `public, max-age=31536000, immutable` | Activos inmutables con content-hash; caché agresivo seguro. |
 | `/stockfish/*` (worker JS y `.wasm` versionados) | `public, max-age=31536000, immutable` (`Content-Type: application/wasm` en `.wasm`) | Evita redescargar el binario WASM en partidas y análisis posteriores. |
+| `/audio/*.mp3` (micro-muestras de madera) | `public, max-age=86400` (`Content-Type: audio/mpeg`; `404` sin caché si falta) | Caché de 24 h para muestras estáticas sin bloquear reemplazos futuros ni caer en fallback SPA. |
 | Otros estáticos (`favicon.svg`, `icon-192.png`, `icon-512.png`) | `public, max-age=86400` | Caché moderado de 24 h para iconos. |
 
 ---
@@ -169,7 +170,7 @@ Definida en `client/vite.config.ts` con `vite-plugin-pwa`:
 
 - **Modo de registro:** `registerType: 'autoUpdate'` (Workbox genera `self.skipWaiting()`, `clientsClaim()` y `cleanupOutdatedCaches()`).
 - **Manifiesto:** `name: "Logonauta"`, `short_name: "Logonauta"`, `description: "Ajedrez sin distracciones"`, `display: "standalone"`, `start_url: "/"`, `theme_color: "#09090b"`, `background_color: "#09090b"`, iconos PNG de `192x192` y `512x512` (`any maskable`) generados desde el isotipo SVG oficial (`#0F172A`, `#0EA5E9`, `#F97316`, `#FFFFFF`), además de `favicon.svg` y `apple-touch-icon` en `client/index.html`. Se mantienen intactas las políticas de `Cache-Control` (`public, max-age=86400` para iconos/favicon y `no-cache, no-store, must-revalidate` para `sw.js`, `manifest.webmanifest` e `index.html`).
-- **Exclusión de rutas dinámicas y caché lazy de Stockfish WASM:** `workbox.navigateFallbackDenylist: [/^\/socket\.io/, /^\/health/, /^\/api\//]` y `workbox.globIgnores: ['stockfish/**']` (evita superar el límite de precaché de `2 MiB` y no penaliza la primera carga a jugadores humano vs. humano). Se añade `runtimeCaching` con estrategia `CacheFirst` para `/^\/stockfish\//` (`cacheName: 'stockfish-wasm-cache'`), cacheando el binario WASM bajo demanda al usar IA o análisis post-partida. No existe `runtimeCaching` sobre tráfico WebSocket ni API.
+- **Exclusión de rutas dinámicas, precaché de micro-muestras y caché lazy de Stockfish WASM:** `workbox.globPatterns: ['**/*.{js,css,html,mp3}']` precachea las micro-muestras de madera de `client/public/audio/*.mp3` presentes en el build, mientras `workbox.navigateFallbackDenylist: [/^\/socket\.io/, /^\/health/, /^\/api\//, /^\/audio\//]` impide servir `index.html` ante rutas dinámicas o archivos de audio ausentes y `workbox.globIgnores: ['stockfish/**']` evita superar el límite de precaché de `2 MiB` sin penalizar la primera carga a jugadores humano vs. humano. Se mantiene `runtimeCaching` con estrategia `CacheFirst` para `/^\/stockfish\//` (`cacheName: 'stockfish-wasm-cache'`). No existe `runtimeCaching` sobre tráfico WebSocket ni API.
 - **Actualización segura sin cortar partidas:** En `client/src/hooks/useChessRoom.ts`, al volver la pestaña a primer plano (`visibilitychange` → `visible`) y **solo cuando no hay una partida activa** (`!activeRoomRef.current`), el cliente invoca `navigator.serviceWorker.getRegistration().then(r => r?.update())`. Durante una partida activa nunca se fuerza recarga.
 
 ---

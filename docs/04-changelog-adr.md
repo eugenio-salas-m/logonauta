@@ -99,17 +99,21 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
 - **Decisión:** Ejecutar `evaluateCandidateMove()` en el Web Worker local de Stockfish (`~300–500 ms`, `MultiPV = 3` en `fenAfter`) cuando el toggle **«Alerta de riesgo»** está activo (exclusivo de `Agente IA + Normal`, disponible tras la 1.ª jugada y oculto al terminar). Ante pérdida `≥ 150 cp` o mate permitido, se intercepta el envío a `game:move` y se ofrece **«Confirmar mi jugada»** o **«Adivinar respuesta del rival»** sobre una vista fantasma en `ChessBoard.tsx` (aceptando equivalencias tácticas `≤ 60 cp` de la mejor respuesta). Todo el estado es efímero en cliente con `AbortController` propio.
 - **Consecuencias:** Entrenamiento de cálculo sin distracciones ni costo de backend, manteniendo intacta la única fuente de verdad en RAM del servidor.
 
-### ADR-016: Audio sintético con Web Audio API y posiciones temáticas curadas sin base de datos
+### ADR-016: Audio con micro-muestras reales de madera (+ respaldo Web Audio API) y posiciones temáticas curadas sin base de datos
 - **Estado:** Aceptado y vigente.
-- **Contexto:** Mejorar la sensación táctil de juego mediante sonidos minimalistas de madera y permitir partidas rápidas desde posiciones temáticas (*Reto corto*) sin engordar el precaché PWA ni introducir base de datos.
+- **Contexto:** Mejorar la sensación táctil de juego con golpes orgánicos reales de piezas de madera y permitir partidas rápidas desde posiciones temáticas (*Reto corto*) sin introducir base de datos ni romper el precaché PWA.
 - **Decisión:**
-  - Implementar `client/src/services/chessAudio.ts` usando exclusivamente síntesis nativa de Web Audio API (**0 KB** de assets de audio en Workbox), siempre activa con desbloqueo seguro tras el primer gesto del usuario.
+  - Implementar `client/src/services/chessAudio.ts` precargando en segundo plano (`fetch` + `decodeAudioData` al primer gesto del usuario) micro-muestras estáticas en `client/public/audio/*.mp3` (`move.mp3`, `capture.mp3`, `castle.mp3`, `check.mp3`, `promotion.mp3`, `game-end.mp3`), reproducidas vía `AudioBufferSourceNode` con microvariación de `playbackRate` (`0.97–1.03`), doble disparo de `move.mp3` (`+80 ms`) para enroque si falta `castle.mp3`, y respaldo automático a síntesis Web Audio API si algún buffer aún no está cargado. Workbox incluye `mp3` en `globPatterns` y excluye `/^\/audio\//` de `navigateFallbackDenylist`; Express sirve `/audio/*.mp3` con `Content-Type: audio/mpeg` y `Cache-Control: public, max-age=86400` (y `404` sin caché si falta).
   - Definir un catálogo estático curado (`client/src/data/themedPositions.ts` y `server/src/data/themedPositions.ts`) validado estrictamente en backend mediante `chess.js` al crear la sala (`room:create`).
-- **Consecuencias:** Cero impacto en caché/PWA y cero persistencia, garantizando validez legal y sincronización exacta en partidas `1 vs 1` y `Agente IA`.
+- **Consecuencias:** Sonido realista de madera con latencia cero y tolerancia total a fallos o ausencia parcial de muestras, manteniendo intactas las políticas de caché de la PWA y cero persistencia.
 
 ---
 
 ## Changelog técnico
+
+### v1.5.1 — Muestras reales de madera en audio (`.mp3` estáticos + respaldo sintético Web Audio API)
+- **Audio híbrido (`client/src/services/chessAudio.ts`):** Precarga en segundo plano (`fetch` + `decodeAudioData` tras el primer gesto) de `/audio/move.mp3`, `/audio/capture.mp3`, `/audio/castle.mp3`, `/audio/check.mp3`, `/audio/promotion.mp3` y `/audio/game-end.mp3` en un `Map<ChessSoundType, AudioBuffer>`, reproducción con `AudioBufferSourceNode` y `playbackRate` orgánico (`0.97–1.03`), doble disparo de `move.mp3` (`+80 ms`) para enroque si falta `castle.mp3`, y respaldo automático a la síntesis Web Audio API si algún archivo aún no está disponible.
+- **PWA y Express (`client/vite.config.ts`, `server/src/index.ts`):** Workbox `globPatterns` ampliado a `**/*.{js,css,html,mp3}` y `/^\/audio\//` agregado a `navigateFallbackDenylist`; Express sirve `/audio/*.mp3` con `Content-Type: audio/mpeg` y `Cache-Control: public, max-age=86400`, devolviendo `404` sin caché si el archivo no existe en lugar del fallback SPA `index.html`.
 
 ### v1.5.0 — Configuración previa de partida, Alerta de riesgo con vista fantasma, audio Web Audio API y Reto corto
 - **Cuadro previo y visibilidad estricta (`NewGameModal.tsx`, `HomeScreen.tsx`, `GameScreen.tsx`, `room:create`):** El botón del Caballo blanco abre un cuadro limpio con dos secciones (**Tipo de oponente:** `1 vs 1` / `Agente IA` con 3 niveles; **Modo de juego:** `Normal` / `Reto corto`). En el tablero, **«Enlace»** solo aparece en `1 vs 1` (`waiting`), **«Alerta de riesgo»** solo en `Agente IA + Normal` tras la 1.ª jugada hasta finalizar la partida, y se retira `AppLogo` del encabezado del tablero.

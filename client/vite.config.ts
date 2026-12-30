@@ -31,8 +31,14 @@ export default defineConfig({
         ],
       },
       workbox: {
+        globPatterns: ['**/*.{js,css,html,mp3}'],
         globIgnores: ['stockfish/**'],
-        navigateFallbackDenylist: [/^\/socket\.io/, /^\/health/, /^\/api\//],
+        navigateFallbackDenylist: [
+          /^\/socket\.io/,
+          /^\/health/,
+          /^\/api\//,
+          /^\/audio\//,
+        ],
         runtimeCaching: [
           {
             urlPattern: /^\/stockfish\/.*\.(?:js|wasm)$/,

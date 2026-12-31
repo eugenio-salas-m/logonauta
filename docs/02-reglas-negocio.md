@@ -194,7 +194,11 @@ Pensada para sobrevivir cambios de app en móvil (p. ej. compartir el enlace por
 
 1. **Progresión y estructura de partida (`matrixLevels.ts`):**
    - Cada partida consta de **12 rondas/jugadas** exactas (un único tablero por ronda), sin base de datos, sin Socket.io y sin historial persistente.
-   - Si el usuario acierta la totalidad del patrón en una ronda, avanza al siguiente escalón de la tabla fija; si falla al menos una casilla o se le agota el tiempo, repite la misma dificultad (mismo tamaño de tablero y cantidad de casillas iluminadas, con un patrón aleatorio nuevo), avanzando igualmente el contador hasta concluir la ronda 12.
+   - Si el usuario acierta la totalidad del patrón en una ronda, reinicia el contador de fallos consecutivos (`consecutiveFailures = 0`) y avanza al siguiente escalón de la tabla fija (hasta el nivel 12).
+   - Si falla al menos una casilla o se le agota el tiempo de 15 s, incrementa `consecutiveFailures`:
+     - Si acumula **3 fallos consecutivos** (`consecutiveFailures >= 3`) y está por encima de la etapa 1 (`levelIndex > 0`), baja una etapa (`levelIndex - 1`) y reinicia `consecutiveFailures = 0` para la nueva etapa.
+     - En caso contrario (menos de 3 fallos seguidos o ya en la etapa 1), repite la misma etapa con un patrón aleatorio nuevo.
+   - Al pulsar **«Jugar de nuevo»**, `consecutiveFailures` vuelve a `0`. En todos los casos el contador total de 12 jugadas avanza y la partida concluye al completar la ronda 12.
    - **Tabla de progresión fija (filas × columnas — casillas iluminadas — tiempo de exposición):**
      1. `3×3` — 3 casillas (`3.0 s`) · 2. `3×3` — 4 casillas (`3.0 s`) · 3. `4×4` — 5 casillas (`3.0 s`) · 4. `4×4` — 6 casillas (`3.0 s`) · 5. `5×5` — 7 casillas (`3.0 s`) · 6. `5×5` — 8 casillas (`3.0 s`) · 7. `6×6` — 9 casillas (`4.0 s`) · 8. `6×6` — 10 casillas (`4.0 s`) · 9. `6×6` — 11 casillas (`4.0 s`) · 10. `7×6` — 12 casillas (`5.0 s`) · 11. `7×6` — 13 casillas (`5.0 s`) · 12. `7×6` — 14 casillas (`5.0 s`).
 2. **Flujo temporal, animaciones y audio por jugada (`MatrixScreen.tsx`, `MatrixBoard.tsx`, `matrixAudio.ts`):**

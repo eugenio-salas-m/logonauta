@@ -51,6 +51,7 @@ export function MatrixScreen({ onExit }: MatrixScreenProps) {
   const confirmTimerRef = useRef<number | null>(null);
   const lowTimePlayedRef = useRef(false);
   const roundSucceededRef = useRef(false);
+  const consecutiveFailuresRef = useRef(0);
 
   const levelConfig = MATRIX_LEVELS[round.levelIndex];
 
@@ -149,9 +150,20 @@ export function MatrixScreen({ onExit }: MatrixScreenProps) {
           return;
         }
 
-        const nextLevelIndex = roundSucceededRef.current
-          ? Math.min(MATRIX_LEVELS.length - 1, round.levelIndex + 1)
-          : round.levelIndex;
+        let nextLevelIndex = round.levelIndex;
+        if (roundSucceededRef.current) {
+          consecutiveFailuresRef.current = 0;
+          nextLevelIndex = Math.min(
+            MATRIX_LEVELS.length - 1,
+            round.levelIndex + 1
+          );
+        } else {
+          consecutiveFailuresRef.current += 1;
+          if (consecutiveFailuresRef.current >= 3 && round.levelIndex > 0) {
+            nextLevelIndex = round.levelIndex - 1;
+            consecutiveFailuresRef.current = 0;
+          }
+        }
         const nextLevel = MATRIX_LEVELS[nextLevelIndex];
         const nextPattern = generateMatrixPattern(
           nextLevel.rows,
@@ -243,6 +255,7 @@ export function MatrixScreen({ onExit }: MatrixScreenProps) {
     unlockMatrixAudio();
     clearAllTimers();
     roundSucceededRef.current = false;
+    consecutiveFailuresRef.current = 0;
     lowTimePlayedRef.current = false;
     setConfirmingExit(false);
     setCorrectRounds(0);

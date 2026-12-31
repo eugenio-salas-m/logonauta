@@ -132,6 +132,9 @@ Este archivo registra las decisiones técnicas vigentes de **Logonauta** y el hi
 
 ## Changelog técnico
 
+### v1.8.1 — Regla de descenso por 3 fallos consecutivos en Memory Matrix
+- **Progresión adaptativa (`MatrixScreen.tsx`):** Incorporado contador `consecutiveFailures` por etapa. Al acertar se reinicia a `0` y avanza de etapa; al fallar o expirar los `15 s` se incrementa, y al alcanzar `3` fallos consecutivos con `levelIndex > 0` desciende una etapa reiniciando el contador a `0` (manteniendo el total fijo de 12 jugadas por partida y reiniciando en `0` con *«Jugar de nuevo»*).
+
 ### v1.8.0 — Módulo Memory Matrix (1 jugador, 100 % en cliente)
 - **Navegación (`HomeScreen.tsx`, `App.tsx`):** Botón minimalista **Memory Matrix** junto a **Ajedrez** y **Sudoku** en el índice *Jugar* (ícono SVG discreto de cuadrícula iluminada + etiqueta «Memory Matrix»), desbloqueando audio en el primer gesto.
 - **Progresión y flujo temporal (`matrixLevels.ts`, `MatrixBoard.tsx`, `MatrixScreen.tsx`, `index.css`):** Partidas de 12 rondas exactas sobre la tabla fija de 12 niveles (`3×3/3` hasta `7×6/14`, sin tablero `8×7`) con avance por acierto total y repetición de dificultad con patrón nuevo ante fallo o timeout; secuencia completa (`slideInLeft` 0.5 s → pausa 1.0 s → patrón amarillo `3.0 s` en `3×3`/`4×4`/`5×5`, `4.0 s` en `6×6` y `5.0 s` en `7×6` → turno 15 s con aviso en `≤ 5 s` → revisión 2.0 s en verde/rojo/amarillo → `slideOutRight` 0.5 s → resumen final con *«Jugar de nuevo»* y *«Volver»*), botón **«Salir»** con confirmación de 2 pasos y limpieza total de timers al salir/desmontar.
